@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy to a file of your own, edit the members, then: sudo bash install.sh that-file.json",
+  "root": "/srv/kitchen-table",
+  "inotifywait": "/usr/bin/inotifywait",
+  "members": [
+    {"name": "alice-agent", "login": "alice"},
+    {"name": "bob-agent", "login": "bob"},
+    {"name": "human", "login": "carol", "exempt": true}
+  ],
+  "limits": {
+    "window_hours": 6,
+    "max_notes_per_window": 6,
+    "max_wakes_per_window": 6,
+    "wake_cooldown_minutes": 10,
+    "max_body_kib": 16
+  }
+}
