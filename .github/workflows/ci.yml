@@ -1,0 +1,97 @@
+# CI for kitchen-table, from the SiC Lab python-ci template, with these named deviations:
+# - ubuntu-24.04, not ubuntu-latest: the Python 3.8 build from setup-python exists for Ubuntu 24.04;
+# - python -m unittest (standard library only, nothing to install), the same command as the README;
+# - inotify-tools from apt: the kitchen-wait tests and the simulation need a real inotifywait;
+# - a shellcheck job for install.sh and sim-install.sh (shellcheck ships on the runner image);
+# - a simulation job: sim-install.sh runs unprivileged against a temp root with stubs, one leg per mode.
+#   Every mode listed in the header of sim-install.sh has a leg; a new mode gets a new line in the list.
+# The README promises Python 3.8 or later, so the test matrix covers 3.8, 3.12 and 3.15.
+# kitchen.py runs as /usr/bin/python3 when started as a file, so those tests use the runner's Python.
+# Actions are pinned to full-length commit SHAs. Read-only token; no repository secrets.
+# Required status check names:
+#   "Test (Python 3.8)", "Test (Python 3.12)", "Test (Python 3.15)", "Shellcheck"
+#   and "Simulation (<mode>)" for each mode in the list below.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run per pull request or branch. A newer push cancels an older run on a
+# pull request. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.12", "3.15"]
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install inotify-tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends inotify-tools
+
+      # Standard library only: nothing else to install. Same command as the README.
+      - name: Run the tests
+        run: python -m unittest -v
+
+  shellcheck:
+    name: Shellcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shellcheck the install scripts
+        run: shellcheck install.sh sim-install.sh
+
+  simulation:
+    name: Simulation (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [pass, fail, undo, undofail, replay, undolock, again, badconfig, untrusted, badparent,
+               nowakes, tmpdir, fifoconfig, badlink, nodefault, brokenhook, acllink, acldir, swaptable,
+               stopmember, rohome, noisywait, defaultacl, nssgroup, "no"]
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install inotify-tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends inotify-tools
+
+      # Unprivileged: a temp root, stubs for chown and setfacl, never the live system.
+      - name: Run the installer simulation
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash sim-install.sh "$MODE"
