@@ -13,19 +13,23 @@
 #   c. The table: <root> (0750 root) with one inbox folder per member and handoffs/, each 1770 root with ACLs:
 #      every member may write in every folder and read every note; the sticky bit means each deletes only their
 #      own. People who are not members get nothing.
-#   TEST: the unit tests; the installed tool, kitchen-hook and kitchen-wait as members on the real folders (one
-#   TEST note appears in the first member's inbox for a moment and is removed); the ACLs (write, read, no delete
-#   of another member's file, nothing for a non-member).
+#   TEST: the unit tests; the installed tool and kitchen-hook as members on the real folders; kitchen-wait as the
+#   first member on a scratch table of that member's own in /tmp (removed after); the ACLs (write, read, no
+#   delete of another member's file, nothing for a non-member).
 #
-# Needs: Linux, python3 (3.8 or later), inotifywait (package inotify-tools), setfacl and getfacl (package acl), a
-# file system with POSIX ACLs. The script checks for them and installs no packages.
+# Trust: the checkout (this folder, kitchen.py, tests/) and every folder above it, the table's parent folders and
+# inotifywait must belong to root (or to the user who ran sudo) and must not be writable by group or others. The
+# sources and the config are copied once into a root-only folder; what was checked and shown is what is installed.
+#
+# Needs: Linux, python3 (3.8 or later), inotifywait (package inotify-tools), setfacl and getfacl (package acl),
+# flock and runuser (util-linux), a file system with POSIX ACLs. The script checks for them and installs no packages.
 # The undo script lands in /var/lib/kitchen-table/. It keeps every note: a folder with notes in it stays.
 #
-# Simulation (unprivileged, never touches the system): bash sim-install.sh [pass|fail|undo|again|badconfig|no]
-# shellcheck disable=SC2015 # ok/fail only echo, so "A && ok || fail" is safe
+# Simulation (unprivileged, never touches the system): bash sim-install.sh [mode] (see its header for the modes)
+# shellcheck disable=SC2015,SC2016 # ok/fail only echo, so "A && ok || fail" is safe; sh -c scripts take "$1"
 set -euo pipefail
 umask 022
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="${ROOT:-}"
 SIMULATE="${SIMULATE:-0}"
 ASSUME_YES=0
@@ -33,7 +37,7 @@ CONF_SRC=""
 for arg in "$@"; do
 	case "$arg" in
 	--yes) ASSUME_YES=1 ;;
-	-h | --help) sed -n '2,26p' "$0"; exit 0 ;;
+	-h | --help) sed -n '2,30p' "$0"; exit 0 ;;
 	-*) echo "unknown option: $arg" >&2; exit 2 ;;
 	*) [[ -z "$CONF_SRC" ]] && CONF_SRC="$arg" || { echo "one config file only" >&2; exit 2; } ;;
 	esac
@@ -45,7 +49,7 @@ info() { echo "    $*"; }
 FAILS=0
 ok() { info "ok   $*"; }
 fail() { info "FAIL $*"; FAILS=$((FAILS + 1)); }
-stop_if_failed() { if [[ "$FAILS" -gt 0 ]]; then echo; echo "STOP: $FAILS check(s) failed. Nothing was changed."; exit 1; fi; }
+stop_if_failed() { if [[ "$FAILS" -gt 0 ]]; then echo; echo "STOP: $FAILS check(s) failed. Nothing was installed."; exit 1; fi; }
 
 if [[ "$SIMULATE" == 1 ]]; then
 	[[ -n "$ROOT" && "$ROOT" != / && -d "$ROOT" ]] || { echo "STOP: SIMULATE=1 needs ROOT=<existing temp dir>" >&2; exit 1; }
@@ -61,8 +65,123 @@ ETC="$ROOT/etc/kitchen-table"
 CONF="$ETC/config.json"
 STATE="$ROOT/var/lib/kitchen-table"
 UNDO="$STATE/undo-$TS.sh"
-SRC="$HERE/kitchen.py"
-LOCK="$ROOT/run/lock/kitchen-table-install.lock"
+MARK="$STATE/installed"          # names the install in place; an undo only acts on its own install
+LOCK="$STATE/install.lock"
+STAGE=""                         # root-only copy of the sources and the config
+SCR=""                           # the first member's scratch table for the kitchen-wait TEST
+WPID=""
+APPLIED=0
+
+# Whose files may the installer trust: root, the user who ran sudo, and in the simulation its own user.
+TRUST_UIDS=(0)
+[[ -n "${SUDO_UID:-}" ]] && TRUST_UIDS+=("$SUDO_UID")
+[[ "$SIMULATE" == 1 ]] && TRUST_UIDS+=("$(id -u)")
+trusted_uid() { local u; for u in "${TRUST_UIDS[@]}"; do [[ "$1" == "$u" ]] && return 0; done; return 1; }
+# trusted_chain PATH: PATH and every folder above it belong to a trusted uid, and nobody else can write them: not
+# others (a sticky world-writable folder such as /tmp is not trusted either), not a group with an untrusted member,
+# not a named ACL entry for an untrusted user or group. Prints the first problem.
+TRUST_PY="$(cat <<'PY'
+import grp, os, pwd, stat, struct, sys
+stop, trusted, path = sys.argv[1], {int(u) for u in sys.argv[2].split(",")}, sys.argv[3]
+USERS = pwd.getpwall()
+def name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+def group_ok(gid):
+    try:
+        g = grp.getgrgid(gid)
+    except KeyError:
+        return False, str(gid)
+    users = {p.pw_uid for p in USERS if p.pw_name in g.gr_mem or p.pw_gid == gid}
+    bad = sorted(name(u) for u in users - trusted)
+    return not bad, f"group {g.gr_name} (members: {', '.join(bad)})"
+def acl(p):
+    try:
+        raw = os.getxattr(p, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return []
+    return [struct.unpack_from("<HHI", raw, 4 + 8 * i) for i in range((len(raw) - 4) // 8)]
+d = path
+while True:
+    try:
+        st = os.lstat(d)
+    except OSError as e:
+        print(f"{d}: cannot stat it ({e.strerror})")
+        sys.exit(1)
+    if st.st_uid not in trusted:
+        print(f"{d} belongs to {name(st.st_uid)} (only root or the installing user may own it)")
+        sys.exit(1)
+    if not stat.S_ISLNK(st.st_mode):
+        if st.st_mode & 0o002:
+            print(f"{d} is writable by others (mode {stat.S_IMODE(st.st_mode):o})")
+            sys.exit(1)
+        entries = acl(d)
+        mask = next((perm for tag, perm, _ in entries if tag == 0x10), 7)
+        writers = []   # ("user", uid) or ("group", gid) entries that can write
+        if entries:
+            for tag, perm, i in entries:
+                if (perm & mask) & 2:
+                    if tag == 0x02:
+                        writers.append(("user", i))
+                    elif tag == 0x04:
+                        writers.append(("group", st.st_gid))
+                    elif tag == 0x08:
+                        writers.append(("group", i))
+        elif st.st_mode & 0o020:
+            writers.append(("group", st.st_gid))
+        for kind, i in writers:
+            if kind == "user" and i not in trusted:
+                print(f"{d} is writable by {name(i)} (an ACL entry)")
+                sys.exit(1)
+            if kind == "group":
+                good, who = group_ok(i)
+                if not good:
+                    print(f"{d} is writable by {who}")
+                    sys.exit(1)
+    if d in (stop, "/"):
+        sys.exit(0)
+    d = os.path.dirname(d)
+PY
+)"
+trusted_chain() {
+	local stop="/" uids
+	[[ "$SIMULATE" == 1 && ("$1" == "$ROOT" || "$1" == "$ROOT"/*) ]] && stop="$ROOT"
+	uids="$(IFS=,; echo "${TRUST_UIDS[*]}")"
+	python3 -I -c "$TRUST_PY" "$stop" "$uids" "$1"
+}
+# check_trusted WHAT PATH: the path as given and the path with symlinks resolved, both trusted.
+check_trusted() {
+	local why real
+	why="$(trusted_chain "$2")" || { fail "$1: $why"; return 0; }
+	real="$(realpath -e -- "$2" 2>/dev/null)" || { fail "$1: $2 does not exist"; return 0; }
+	why="$(trusted_chain "$real")" || { fail "$1: $why"; return 0; }
+	ok "$1: $2 (owned by root or you, nobody else can change it or a folder above it)"
+}
+nearest_existing() { local d="$1"; while [[ ! -e "$d" ]]; do d="$(dirname -- "$d")"; done; printf '%s' "$d"; }
+
+as_member() { local u="$1"; shift; runuser -u "$u" -- "$@"; }
+cleanup() {
+	if [[ -n "$WPID" ]]; then kill "$WPID" 2>/dev/null || true; wait "$WPID" 2>/dev/null || true; WPID=""; fi
+	if [[ -n "$SCR" ]]; then as_member "${LOGINS[0]}" sh -c 'rm -rf -- "$1"' sh "$SCR" >/dev/null 2>&1 || true; SCR=""; fi
+	if [[ -n "${TABLE:-}" && -d "${TABLE:-}" && ! -L "${TABLE:-}" ]]; then
+		for f in "${FOLDERS[@]}"; do rm -f -- "$TABLE/$f/.kitchen-acl-test-$TS"; done   # unlink only: never follows
+	fi
+	if [[ -n "$STAGE" && -d "$STAGE" ]]; then rm -rf -- "$STAGE"; STAGE=""; fi
+}
+undo_now() {
+	if [[ "$APPLIED" == 1 ]]; then
+		APPLIED=0
+		echo "    undoing now: bash $UNDO --yes"
+		bash "$UNDO" --yes 2>&1 | sed 's/^/    /' || echo "    WARN the undo did not finish: sudo bash $UNDO"
+	fi
+}
+die() { echo "STOP: $*" >&2; cleanup; undo_now; exit 1; }
+on_exit() { local rc=$?; cleanup; [[ $rc -ne 0 ]] && undo_now; exit "$rc"; }
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+LOGINS=(); NAMES=(); INBOXES=(); FOLDERS=()
 
 # ------------------------------------------------------------------ 1. checks
 say "1/6 checks"
@@ -73,26 +192,43 @@ fi
 if command -v python3 >/dev/null && python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))'; then
 	ok "python3 $(python3 -I -c 'import platform; print(platform.python_version())')"
 else fail "python3 3.8 or later is missing"; fi
-[[ -f "$SRC" && -f "$HERE/tests/test_kitchen.py" ]] && ok "sources: kitchen.py and tests/" || fail "kitchen.py or tests/ missing next to install.sh"
+SOURCES=(install.sh kitchen.py tests/__init__.py tests/test_kitchen.py)
+for s in "${SOURCES[@]}"; do [[ -f "$HERE/$s" && ! -L "$HERE/$s" ]] || fail "$s missing next to install.sh (or a symlink)"; done
 [[ -x /usr/bin/python3 ]] && ok "/usr/bin/python3 exists (the tool's first line)" || fail "/usr/bin/python3 missing (the tool's first line names it)"
-for c in setfacl getfacl flock; do
-	command -v "$c" >/dev/null && ok "$c found" || fail "$c missing (setfacl and getfacl: package acl; flock: util-linux)"
+for c in setfacl getfacl flock runuser realpath; do
+	command -v "$c" >/dev/null && ok "$c found" || fail "$c missing (setfacl and getfacl: package acl; flock, runuser: util-linux)"
 done
 stop_if_failed
-
-TSV="$(python3 -I "$SRC" check-config --tsv "$CONF_SRC" 2>&1)" && ok "the config is valid: $CONF_SRC" \
+# The checkout runs as root (the unit tests) and becomes /usr/local/bin/kitchen: nobody else may be able to change it.
+check_trusted "the checkout" "$HERE"
+for s in "${SOURCES[@]}"; do check_trusted "source $s" "$HERE/$s"; done
+check_trusted "source folder tests/" "$HERE/tests"
+stop_if_failed
+# One copy of the sources and the config, in a folder only root can reach: checked, shown, tested and installed.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/kitchen-table-install.XXXXXX")"
+chmod 0700 "$STAGE"
+mkdir "$STAGE/tests"
+for s in kitchen.py tests/__init__.py tests/test_kitchen.py; do cp -- "$HERE/$s" "$STAGE/$s"; done
+cp -- "$CONF_SRC" "$STAGE/config.json" 2>/dev/null || { fail "cannot read the config $CONF_SRC"; stop_if_failed; }
+SRC="$STAGE/kitchen.py"
+TSV="$(python3 -I "$SRC" check-config --tsv "$STAGE/config.json" 2>&1)" && ok "the config is valid: $CONF_SRC (a copy is what gets installed)" \
 	|| { fail "the config is not valid: $TSV"; stop_if_failed; }
 TABLE="$(awk -F'\t' '$1 == "root" {print $2}' <<<"$TSV")"
 IW="$(awk -F'\t' '$1 == "inotifywait" {print $2}' <<<"$TSV")"
-NAMES=(); LOGINS=(); INBOXES=()
 while IFS=$'\t' read -r kind name login inbox exempt; do
 	[[ "$kind" == member ]] || continue
-	NAMES+=("$name"); LOGINS+=("$login"); INBOXES+=("$inbox")
-	info "     member $name (login $login, inbox $inbox/)$([[ "$exempt" == exempt ]] && echo ", exempt from the note limits")"
+	# kitchen.py checked these already; check again here, so nothing odd can ever reach a path or an ACL
+	if [[ "$name" =~ ^[a-z][a-z0-9-]{0,31}$ && "$login" =~ ^[a-z_][a-z0-9_.-]{0,31}$ && "$inbox" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ && "$inbox" != handoffs ]]; then
+		NAMES+=("$name"); LOGINS+=("$login"); INBOXES+=("$inbox")
+		info "     member $name (login $login, inbox $inbox/)$([[ "$exempt" == exempt ]] && echo ", exempt from the note limits")"
+	else fail "a member record is not well formed: $name / $login / $inbox"; fi
 done <<<"$TSV"
 while IFS=$'\t' read -r kind text; do
 	[[ "$kind" == warning ]] && info "WARN $text"
 done <<<"$TSV"
+[[ "${#NAMES[@]}" -ge 2 ]] || fail "the config names fewer than 2 members"
+[[ "$TABLE" =~ ^/[A-Za-z0-9._+@/-]+$ && "$IW" =~ ^/[A-Za-z0-9._+@/-]+$ ]] || fail "the table root or inotifywait path is not well formed"
+stop_if_failed
 FOLDERS=("${INBOXES[@]}" handoffs)
 if [[ "$SIMULATE" == 1 ]]; then
 	# the simulation's config points the table into the temp root; anything else would touch the live system
@@ -103,117 +239,135 @@ else
 	*) fail "table root $TABLE: put it under /srv, /var, /opt, /home, /data or /mnt" ;;
 	esac
 fi
-[[ -d "$(dirname "$TABLE")" ]] && ok "$(dirname "$TABLE") exists" || fail "$(dirname "$TABLE") does not exist"
+if [[ -d "$(dirname "$TABLE")" ]]; then
+	# root creates and sets up the table by its path: no member may be able to rename or replace a folder above it
+	check_trusted "the table's parent" "$(dirname "$TABLE")"
+	[[ "$(realpath -e -- "$(dirname "$TABLE")")" == "$(dirname "$TABLE")" ]] && ok "no symlink on the way to the table" \
+		|| fail "the table's parent $(dirname "$TABLE") goes through a symlink; give the real path"
+else fail "$(dirname "$TABLE") does not exist"; fi
 for i in "${!LOGINS[@]}"; do
 	getent passwd "${LOGINS[$i]}" >/dev/null 2>&1 && ok "user ${LOGINS[$i]} exists (${NAMES[$i]})" || fail "no user ${LOGINS[$i]} (${NAMES[$i]})"
 done
-[[ -x "$IW" ]] && ok "inotifywait at $IW" || fail "$IW missing (install inotify-tools, or set inotifywait in the config)"
-for p in "$BIN/kitchen" "$BIN/kitchen-hook" "$BIN/kitchen-wait" "$CONF" "$TABLE"; do
-	[[ -e "$p" || -L "$p" ]] && fail "$p exists already (installed before? run its undo first)" || ok "$p not present"
-done
-mkdir -p "$(dirname "$LOCK")"
+if [[ -x "$IW" ]]; then check_trusted "inotifywait (the unit tests run it as root)" "$IW"
+else fail "$IW missing (install inotify-tools, or set inotifywait in the config)"; fi
+for p in "$BIN" "$ETC" "$STATE"; do check_trusted "the folder for $p" "$(nearest_existing "$p")"; done
+stop_if_failed
+mkdir -p "$STATE"
+chmod 0700 "$STATE"
 exec 9>>"$LOCK"
 flock -n 9 && ok "took the install lock" || fail "another kitchen-table install is running"
+stop_if_failed
+# the lock is held from here on: these checks cannot go stale before the change
+for p in "$BIN/kitchen" "$BIN/kitchen-hook" "$BIN/kitchen-wait" "$CONF" "$TABLE" "$MARK"; do
+	[[ -e "$p" || -L "$p" ]] && fail "$p exists already (installed before? run its undo first; an undo that kept notes leaves the table: move it aside first)" || ok "$p not present"
+done
 stop_if_failed
 
 # ------------------------------------------------------------------ 2. plan
 say "2/6 plan"
 echo "    a. $BIN/kitchen (root 0755) and symlinks $BIN/kitchen-hook, $BIN/kitchen-wait"
-echo "    b. $CONF (root 0644), a copy of $CONF_SRC"
+echo "    b. $CONF (root 0644), a copy of $CONF_SRC as read now:"
+python3 -I "$SRC" check-config "$STAGE/config.json" 2>&1 | sed 's/^/         /'
 echo "    c. $TABLE (0750) and, each 1770 with ACLs for ${#LOGINS[@]} members: ${FOLDERS[*]}"
-echo "    TEST: unit tests, the tool and both hooks as members, the ACLs. One TEST note appears in"
-echo "    ${INBOXES[0]}/ for a moment and is removed. Nobody's home or Claude Code settings are changed."
+echo "    TEST: unit tests, the tool and kitchen-hook as members, kitchen-wait as ${LOGINS[0]} on a scratch table of"
+echo "    their own in /tmp, the ACLs. Nobody's home or Claude Code settings are changed."
 echo "    Undo script (written before any change): $UNDO"
 if [[ "$ASSUME_YES" != 1 ]]; then
 	printf "Go ahead? [y/N] "
 	read -r ans || ans=""
-	[[ "$ans" == y || "$ans" == Y ]] || { echo "Stopped. Nothing was changed."; exit 0; }
+	[[ "$ans" == y || "$ans" == Y ]] || { echo "Stopped. Nothing was installed."; exit 0; }
 fi
 
 # ------------------------------------------------------------------ 3. undo script first
 say "3/6 writing the undo script first"
-mkdir -p "$STATE"
-chmod 0700 "$STATE"
 SRC_SUM="$(sha256sum "$SRC" | cut -d' ' -f1)"
-CONF_SUM="$(sha256sum "$CONF_SRC" | cut -d' ' -f1)"
+CONF_SUM="$(sha256sum "$STAGE/config.json" | cut -d' ' -f1)"
 ETC_NEW=0; [[ -d "$ETC" ]] || ETC_NEW=1
+OWNER_UID="$(id -u)"
 q() { printf '%q' "$1"; }
 {
 	cat <<EOF
 #!/usr/bin/env bash
 # Undo of the kitchen-table install of $TS (written by install.sh). Self-contained.
 set -uo pipefail
+M=$(q "$MARK")
+if [[ "\$(cat "\$M" 2>/dev/null)" != $TS ]]; then
+	echo "STOP: this undo belongs to the kitchen-table install of $TS, but the install in place is: \$(cat "\$M" 2>/dev/null || echo none)."
+	echo "Nothing was changed. Use the undo of the install in place (in $(q "$STATE"))."
+	exit 1
+fi
 echo "Will: remove $(q "$BIN")/kitchen, kitchen-hook and kitchen-wait and $(q "$CONF") (when they are still the"
 echo "      ones installed), and the table folders under $(q "$TABLE") that hold no files. Every note stays:"
 echo "      a folder with files in it is kept, with its permissions. Nobody's home is touched."
 if [[ "\${1:-}" != --yes ]]; then printf "Go ahead? [y/N] "; read -r ans; [[ "\$ans" == y || "\$ans" == Y ]] || { echo "Stopped. Nothing was changed."; exit 0; }; fi
 B=$(q "$BIN")
+rm -f "\$B/kitchen.new.$TS"
 for l in kitchen-hook kitchen-wait; do
 	if [[ -L "\$B/\$l" && "\$(readlink "\$B/\$l")" == kitchen ]]; then rm -f "\$B/\$l"; echo "removed \$B/\$l"
 	elif [[ -e "\$B/\$l" || -L "\$B/\$l" ]]; then echo "KEPT \$B/\$l: not the symlink install.sh made"; fi
 done
-if [[ -f "\$B/kitchen" ]]; then
+if [[ -f "\$B/kitchen" && ! -L "\$B/kitchen" ]]; then
 	if [[ "\$(sha256sum "\$B/kitchen" | cut -d' ' -f1)" == $SRC_SUM ]]; then rm -f "\$B/kitchen"; echo "removed \$B/kitchen"
 	else echo "KEPT \$B/kitchen: changed since it was installed"; fi
 fi
 C=$(q "$CONF")
+rm -f "\$C.new.$TS"
+CONF_GONE=1
 if [[ -f "\$C" ]]; then
+	KEEP=0
 	if [[ "\$(sha256sum "\$C" | cut -d' ' -f1)" != $CONF_SUM ]]; then
-		cp -a "\$C" $(q "$STATE/config.json.changed-$TS"); echo "the config had been changed: a copy is in $(q "$STATE/config.json.changed-$TS")"
+		if cp -a "\$C" $(q "$STATE/config.json.changed-$TS"); then echo "the config had been changed: a copy is in $(q "$STATE/config.json.changed-$TS")"
+		else echo "KEPT \$C: it had been changed and a copy could not be saved"; KEEP=1; CONF_GONE=0; fi
 	fi
-	rm -f "\$C"; echo "removed \$C"
+	[[ "\$KEEP" == 1 ]] || { rm -f "\$C"; echo "removed \$C"; }
 fi
-[[ $ETC_NEW == 1 ]] && rmdir $(q "$ETC") 2>/dev/null && echo "removed $(q "$ETC")"
+[[ $ETC_NEW == 1 && "\$CONF_GONE" == 1 ]] && rmdir $(q "$ETC") 2>/dev/null && echo "removed $(q "$ETC")"
 T=$(q "$TABLE")
-for f in$(printf ' %q' "${FOLDERS[@]}"); do
-	d="\$T/\$f"
-	[[ -d "\$d" ]] || continue
-	n="\$(find "\$d" -mindepth 1 -maxdepth 1 | wc -l)"
-	if [[ "\$n" == 0 ]]; then rmdir "\$d" && echo "removed \$d"; else echo "KEPT \$d: it holds \$n file(s) (notes are the record)"; fi
-done
-if [[ -d "\$T" ]]; then
+if [[ -d "\$T" && ! -L "\$T" && "\$(stat -c %u "\$T")" == $OWNER_UID ]]; then
+	for f in$(printf ' %q' "${FOLDERS[@]}"); do
+		d="\$T/\$f"
+		[[ -d "\$d" && ! -L "\$d" ]] || continue
+		rm -f "\$d/.kitchen-acl-test-$TS"
+		n="\$(find "\$d" -mindepth 1 -maxdepth 1 | wc -l)"
+		if [[ "\$n" == 0 ]]; then rmdir "\$d" && echo "removed \$d"; else echo "KEPT \$d: it holds \$n file(s) (notes are the record)"; fi
+	done
 	if rmdir "\$T" 2>/dev/null; then echo "removed \$T"
-	else echo "KEPT \$T (it still holds folders with notes). Check them, then remove the folder by hand if wanted."; fi
-fi
+	else
+		echo "KEPT \$T (it still holds folders with notes). Check them, then remove the folder by hand if wanted."
+		echo "     To install again, move it aside first (for example: mv \$T \$T.old): install.sh refuses an existing table."
+	fi
+elif [[ -e "\$T" || -L "\$T" ]]; then echo "KEPT \$T: it is not the folder this install made (not a folder, or another owner)"; fi
+rm -f "\$M"
 echo "Members remove kitchen-hook and kitchen-wait from their own Claude Code settings; this undo does not touch them."
 echo "Undone: kitchen-table ($TS)."
 EOF
 } >"$UNDO"
 chmod 0700 "$UNDO"
-bash -n "$UNDO" || { echo "STOP: the undo script does not parse (nothing was changed)" >&2; exit 1; }
+bash -n "$UNDO" || { echo "STOP: the undo script does not parse (nothing was installed)" >&2; exit 1; }
 info "wrote $UNDO"
-APPLIED=0
-undo_now() {
-	if [[ "$APPLIED" == 1 ]]; then
-		APPLIED=0
-		echo "    undoing now: bash $UNDO --yes"
-		bash "$UNDO" --yes 2>&1 | sed 's/^/    /' || echo "    WARN the undo did not finish: sudo bash $UNDO"
-	fi
-}
-die() { echo "STOP: $*" >&2; undo_now; exit 1; }
-on_exit() { local rc=$?; [[ $rc -ne 0 ]] && undo_now; exit "$rc"; }
-trap on_exit EXIT
-trap 'exit 130' INT TERM
+APPLIED=1
+echo "$TS" >"$MARK"
+chmod 0600 "$MARK"
 
 # ------------------------------------------------------------------ 4. apply
 say "4/6 apply"
-APPLIED=1
 mkdir -p "$BIN"
-cp "$SRC" "$BIN/kitchen.new.$$"
-chown root:root "$BIN/kitchen.new.$$"
-chmod 0755 "$BIN/kitchen.new.$$"
-mv -f "$BIN/kitchen.new.$$" "$BIN/kitchen"
+cp "$SRC" "$BIN/kitchen.new.$TS"
+chown root:root "$BIN/kitchen.new.$TS"
+chmod 0755 "$BIN/kitchen.new.$TS"
+mv -f "$BIN/kitchen.new.$TS" "$BIN/kitchen"
 ln -s kitchen "$BIN/kitchen-hook"
 ln -s kitchen "$BIN/kitchen-wait"
 info "a. $BIN/kitchen, kitchen-hook, kitchen-wait"
 [[ -d "$ETC" ]] || { mkdir -p "$ETC"; chown root:root "$ETC"; chmod 0755 "$ETC"; }
-cp "$CONF_SRC" "$CONF.new.$$"
-chown root:root "$CONF.new.$$"
-chmod 0644 "$CONF.new.$$"
-mv -f "$CONF.new.$$" "$CONF"
+cp "$STAGE/config.json" "$CONF.new.$TS"
+chown root:root "$CONF.new.$TS"
+chmod 0644 "$CONF.new.$TS"
+mv -f "$CONF.new.$TS" "$CONF"
 info "b. $CONF"
 mkdir "$TABLE"
 chown root:root "$TABLE"
+setfacl -b -k "$TABLE"   # drop any ACL inherited from the parent: only the entries below may exist
 chmod 0750 "$TABLE"
 RX=""; RWX=""
 for l in "${LOGINS[@]}"; do RX+=",u:$l:rx"; RWX+=",u:$l:rwx"; done
@@ -221,6 +375,7 @@ setfacl -m "g::---${RX}" "$TABLE"
 for f in "${FOLDERS[@]}"; do
 	mkdir "$TABLE/$f"
 	chown root:root "$TABLE/$f"
+	setfacl -b -k "$TABLE/$f"
 	chmod 1770 "$TABLE/$f"
 	setfacl -m "g::---${RWX}" "$TABLE/$f"
 	setfacl -d -m "u::rwx,g::---,o::---${RX}" "$TABLE/$f"
@@ -235,8 +390,8 @@ t_fail() { info "FAIL $*"; TF=$((TF + 1)); }
 as() { local u="$1"; shift; runuser -u "$u" -- "$@" >/dev/null 2>&1; }
 LOG="$STATE/test-$TS"
 mkdir -p "$LOG"
-info "unit tests (about half a minute)"
-if (cd "$HERE" && KITCHEN_TEST_INOTIFYWAIT="$IW" python3 -I -m unittest discover -s tests -t . ) >"$LOG/unittest.out" 2>&1 \
+info "unit tests (about a minute), from the root-only copy"
+if (cd "$STAGE" && KITCHEN_TEST_RELAXED=1 KITCHEN_TEST_INOTIFYWAIT="$IW" python3 -I -m unittest discover -s tests -t . ) >"$LOG/unittest.out" 2>&1 \
 	&& ! grep -q 'skipped' "$LOG/unittest.out"; then
 	t_ok "unit tests pass, none skipped ($(grep -E '^Ran ' "$LOG/unittest.out"))"
 else t_fail "unit tests failed or skipped some: see $LOG/unittest.out"; fi
@@ -257,44 +412,54 @@ assert d["hookEventName"] == "UserPromptSubmit" and d["additionalContext"].start
 done
 out="$(runuser -u "${LOGINS[0]}" -- "$BIN/kitchen" "${KA[@]}" write --to "${NAMES[1]}" --subject x </dev/null 2>&1 || true)"
 [[ "$out" == *"has no body"* ]] && t_ok "kitchen write refuses an empty note (nothing written)" || t_fail "kitchen write with no body: $out"
-# kitchen-wait on the real folder, with a throw-away home so no real read or wake state is touched
+# kitchen-wait as the first member, on a scratch table of that member's own: the member makes every file there
+# (root writes nothing into a folder a member controls), and no real read or wake state is touched
 A="${LOGINS[0]}"
-TH="$(runuser -u "$A" -- mktemp -d /tmp/kitchen-test-home.XXXXXX)"
+SCR="$(runuser -u "$A" -- mktemp -d /tmp/kitchen-test.XXXXXX)"
+python3 -I - "$CONF" "$SCR/table" <<'PY' | runuser -u "$A" -- sh -c 'umask 077 && cat >"$1"' sh "$SCR/config.json"
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["root"], d["limits"] = sys.argv[2], {}
+print(json.dumps(d))
+PY
+runuser -u "$A" -- mkdir -p "$SCR/table/${INBOXES[0]}" "$SCR/home"
+SA=(--config "$SCR/config.json" --home "$SCR/home")
+printf '{"hook_event_name":"SessionStart","session_id":"kitchen-test"}' | runuser -u "$A" -- "$BIN/kitchen-hook" "${SA[@]}" >/dev/null 2>&1 || true
 rc=0; printf '{"hook_event_name":"SessionStart","session_id":"kitchen-test"}' | runuser -u "$A" -- "$BIN/kitchen-wait" \
-	"${KA[@]}" --home "$TH" --timeout 2 >/dev/null 2>"$LOG/wait-arm.err" || rc=$?
+	"${SA[@]}" --timeout 2 >/dev/null 2>"$LOG/wait-arm.err" || rc=$?
 [[ "$rc" == 0 && ! -s "$LOG/wait-arm.err" ]] && t_ok "kitchen-wait as $A: a SessionStart arm times out quietly" \
 	|| t_fail "kitchen-wait as $A: rc $rc on a quiet timeout (see $LOG/wait-arm.err)"
-WN="$TABLE/${INBOXES[0]}/$(date +%Y-%m-%d)-kitchen-install-test-$TS.md"
 { printf '{"hook_event_name":"Stop","session_id":"kitchen-test"}' | runuser -u "$A" -- "$BIN/kitchen-wait" \
-	"${KA[@]}" --home "$TH" --timeout 20 >/dev/null 2>"$LOG/wait-wake.err" \
+	"${SA[@]}" --timeout 20 >/dev/null 2>"$LOG/wait-wake.err" \
 	&& echo 0 >"$LOG/wait-wake.rc" || echo $? >"$LOG/wait-wake.rc"; } &
 WPID=$!
 sleep 2
-printf 'From: install TEST\nSubject: kitchen-wait install TEST (removed at once)\n\nTEST-BODY-MUST-NOT-SHOW\n' >"$TABLE/${INBOXES[0]}/.kitchen-install-test.tmp"
-mv "$TABLE/${INBOXES[0]}/.kitchen-install-test.tmp" "$WN"
+runuser -u "$A" -- sh -c 'printf "From: install TEST\nSubject: kitchen-wait install TEST\n\nTEST-BODY-MUST-NOT-SHOW\n" >"$1/.t" && mv "$1/.t" "$1/$2"' \
+	sh "$SCR/table/${INBOXES[0]}" "$(date +%Y-%m-%d)-kitchen-install-test.md"
 wait "$WPID" || true
+WPID=""
 rc="$(cat "$LOG/wait-wake.rc" 2>/dev/null || echo none)"
-rm -f "$WN"
-rm -rf "$TH"
 if [[ "$rc" == 2 ]] && grep -q 'Kitchen table: new note from .*kitchen-wait install TEST' "$LOG/wait-wake.err" && ! grep -q 'TEST-BODY' "$LOG/wait-wake.err"; then
-	t_ok "kitchen-wait as $A: a new note woke it with exit 2 and one line, no body (TEST note removed)"
+	t_ok "kitchen-wait as $A: a new note woke it with exit 2 and one line, no body"
 else t_fail "kitchen-wait as $A: rc $rc, stderr: $(head -c 200 "$LOG/wait-wake.err" 2>/dev/null)"; fi
-# the ACLs: B writes in A's inbox, A (and C) read it, A cannot delete it, B can
+runuser -u "$A" -- sh -c 'rm -rf -- "$1"' sh "$SCR" && SCR="" || t_fail "could not remove the scratch table $SCR as $A"
+# the ACLs: B writes in A's inbox, A (and C) read it, A cannot delete it, B can. The table is shared reading on
+# purpose: every member reads every note.
 B="${LOGINS[1]}"
 f="$TABLE/${INBOXES[0]}/.kitchen-acl-test-$TS"
 as "$B" touch "$f" && t_ok "$B writes in ${INBOXES[0]}" || t_fail "$B cannot write in ${INBOXES[0]}"
 as "$A" test -r "$f" && t_ok "$A reads $B's file in ${INBOXES[0]}" || t_fail "$A cannot read $B's file in ${INBOXES[0]}"
 if [[ "${#LOGINS[@]}" -ge 3 ]]; then
 	C="${LOGINS[2]}"
-	as "$C" test -r "$f" && t_ok "$C reads $B's file in ${INBOXES[0]}" || t_fail "$C cannot read $B's file in ${INBOXES[0]}"
+	as "$C" test -r "$f" && t_ok "$C reads $B's file in ${INBOXES[0]} (shared reading)" || t_fail "$C cannot read $B's file in ${INBOXES[0]}"
 fi
 as "$A" rm -f "$f" || true
 [[ -e "$f" ]] && t_ok "$A cannot delete $B's file" || t_fail "$A deleted $B's file (sticky bit missing?)"
 as "$B" rm -f "$f" || true
 [[ -e "$f" ]] && t_fail "$B cannot delete their own file" || t_ok "$B deletes their own file"
-rm -f "$f"
+rm -f -- "$f"
 as "$A" touch "$TABLE/handoffs/.kitchen-acl-test-$TS" && t_ok "$A writes in handoffs" || t_fail "$A cannot write in handoffs"
-rm -f "$TABLE/handoffs/.kitchen-acl-test-$TS"
+rm -f -- "$TABLE/handoffs/.kitchen-acl-test-$TS"
 if getent passwd nobody >/dev/null 2>&1 && [[ " ${LOGINS[*]} " != *" nobody "* ]]; then
 	as nobody test -x "$TABLE" && t_fail "nobody (not a member) can enter $TABLE" || t_ok "a non-member (nobody) cannot enter $TABLE"
 fi
@@ -312,7 +477,8 @@ for l in kitchen-hook kitchen-wait; do
 	[[ "$(readlink "$BIN/$l")" == kitchen ]] && vok "$BIN/$l -> kitchen" || vfail "$BIN/$l is not the symlink to kitchen"
 done
 mode_owner_is "$CONF" 644 && vok "$CONF 0644 root" || vfail "$CONF mode or owner wrong"
-[[ "$(sha256sum "$BIN/kitchen" | cut -d' ' -f1)" == "$SRC_SUM" ]] && vok "installed kitchen matches kitchen.py" || vfail "installed kitchen differs from kitchen.py"
+[[ "$(sha256sum "$CONF" | cut -d' ' -f1)" == "$CONF_SUM" ]] && vok "installed config is the one shown in the plan" || vfail "installed config differs from the one shown"
+[[ "$(sha256sum "$BIN/kitchen" | cut -d' ' -f1)" == "$SRC_SUM" ]] && vok "installed kitchen is the checked copy of kitchen.py" || vfail "installed kitchen differs from the checked copy"
 mode_owner_is "$TABLE" 750 && vok "$TABLE 0750 root" || vfail "$TABLE mode or owner wrong"
 for f in "${FOLDERS[@]}"; do
 	missing=""
@@ -320,7 +486,7 @@ for f in "${FOLDERS[@]}"; do
 	mode_owner_is "$TABLE/$f" 1770 && [[ -z "$missing" ]] && vok "$f/: 1770, every member rwx" || vfail "$f/: mode wrong or no rwx for:$missing"
 done
 left=0
-for f in "$TABLE"/*/.kitchen-acl-test-* "$TABLE"/*/*-kitchen-install-test-*; do [[ -e "$f" ]] && left=1; done
+for f in "$TABLE"/*/.kitchen-acl-test-*; do [[ -e "$f" ]] && left=1; done
 [[ "$left" == 0 ]] && vok "no TEST files left on the table" || vfail "a TEST file is left on the table"
 say "done"
 if [[ "$VF" -gt 0 ]]; then echo "$VF verify step(s) failed. Undo: sudo bash $UNDO"; exit 1; fi

@@ -21,6 +21,9 @@ kitchen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kitchen)
 
 INOTIFYWAIT = os.environ.get("KITCHEN_TEST_INOTIFYWAIT") or shutil.which("inotifywait")
+# install.sh sets KITCHEN_TEST_RELAXED=1: the timing checks then allow a slow or busy host (the hook's real budget
+# is its 5 second timeout), so a slow machine can still install the tool
+SLOW = 10 if os.environ.get("KITCHEN_TEST_RELAXED") == "1" else 1
 ME_LOGIN = pwd.getpwuid(os.getuid()).pw_name
 # fake uids for the in-process tests: alice-agent, bob-agent, human (exempt) and a stranger
 ALICE, BOB, HUMAN, MALLORY = 1001, 1002, 1000, 1003
@@ -47,6 +50,13 @@ def members(alice_login="alice-test"):
         {"name": "bob-agent", "login": "bob-test"},
         {"name": "human", "login": "carol-test", "exempt": True},
     ]
+
+
+class TTY(io.StringIO):
+    """stdin of a hook run by hand on a terminal."""
+
+    def isatty(self):
+        return True
 
 
 def read_until(stream, word, limit=10.0):
@@ -187,9 +197,36 @@ class TestConfig(Base):
                 c = kitchen.parse_config(self.good(limits=lim))
                 self.assertEqual(c["limits"], kitchen.DEFAULTS)
                 self.assertTrue(c["warnings"])
-        c = kitchen.parse_config(self.good(limits={"max_notes_per_window": 3, "typo_limit": 1}))
+        c = kitchen.parse_config(self.good(limits={"max_notes_per_window": 3, "_comment": "free"}))
         self.assertEqual(c["limits"]["max_notes_per_window"], 3)
-        self.assertIn("typo_limit", c["warnings"][0])
+        self.assertEqual(c["warnings"], [])
+
+    def test_unknown_limit_is_an_error(self):   # C29: a typo must not quietly mean the default
+        with self.assertRaises(kitchen.ConfigError) as e:
+            kitchen.parse_config(self.good(limits={"max_notes_per_windw": 1}))
+        self.assertIn("max_notes_per_windw", str(e.exception))
+
+    def test_counts_are_whole_numbers(self):     # C22: 2.0 is 2; 2.5 means the default, never a crash
+        c = kitchen.parse_config(self.good(limits={"max_notes_per_window": 2.0, "max_wakes_per_window": 2.5}))
+        self.assertEqual(c["limits"]["max_notes_per_window"], 2)
+        self.assertIsInstance(c["limits"]["max_notes_per_window"], int)
+        self.assertEqual(c["limits"]["max_wakes_per_window"], kitchen.DEFAULTS["max_wakes_per_window"])
+        self.assertTrue(c["warnings"])
+
+    def test_tsv_cannot_be_injected(self):       # C6: no config text can become an extra installer record
+        evil = "x\nmember\tevil\troot\t../../etc\t-"
+        for d in (self.good(limits={evil: 1}), self.good(root="/srv/t\nmember\tevil\troot\t..\t-"),
+                  self.good(inotifywait="/usr/bin/iw\tx"), self.good(**{"_c\nmember\tx": 1, "bad\nmember": 1})):
+            with self.subTest(d=d):
+                with self.assertRaises(kitchen.ConfigError) as e:
+                    kitchen.parse_config(d)
+                self.assertNotIn("\n", str(e.exception))
+                self.assertNotIn("\t", str(e.exception))
+        bad = os.path.join(self.tmp.name, "w.json")
+        write_config(bad, root=self.root, members=members(), limits={"max_body_kib": "a\nmember\tx\ty\tz\t-"})
+        rc, out, _ = self.run_cmd(MALLORY, "check-config", "--tsv", bad)
+        self.assertEqual(rc, 0)
+        self.assertEqual([ln.split("\t")[0] for ln in out.splitlines()].count("member"), 3)
 
     def test_file_checks(self):
         with self.assertRaises(kitchen.ConfigError):
@@ -470,10 +507,11 @@ class TestDelete(Base):
 
 
 class TestHook(Base):
-    def hook(self, uid, config=None, home=None, stdin=""):
+    def hook(self, uid, config=None, home=None, stdin=None):
         out = io.StringIO()
         rc = kitchen.main(["--config", config or self.config, "--home", home or self.homes[uid]], uid=uid, out=out,
-                          user_of=user_of, owner_of=self.owner_of, prog="kitchen-hook", stdin=io.StringIO(stdin))
+                          user_of=user_of, owner_of=self.owner_of, prog="kitchen-hook",
+                          stdin=TTY() if stdin is None else io.StringIO(stdin))
         return rc, out.getvalue()
 
     def test_silent_when_nothing_new(self):
@@ -556,7 +594,7 @@ class TestHookProcess(ProcessBase):
 
     def test_fast_and_silent(self):
         times = [self.run_hook("--config", self.config, "--home", self.home)[1] for _ in range(7)]
-        self.assertLess(statistics.median(times), 100, f"hook median {statistics.median(times):.0f} ms")
+        self.assertLess(statistics.median(times), 100 * SLOW, f"hook median {statistics.median(times):.0f} ms")
         p, _ = self.run_hook("--config", self.config, "--home", self.home)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
 
@@ -630,10 +668,16 @@ class TestLimits(Base):
     def test_read_cuts_a_hand_written_big_file(self):
         self.set_config(max_body_kib=1)
         p = os.path.join(self.root, "to-alice-agent", "2026-01-02-bob-agent-huge.md")
-        put(p, "Subject: huge\n\n" + "A" * 3000 + "TAIL-NOT-SHOWN")
+        put(p, "Subject: huge\n\n" + "A" * 6000 + "TAIL-NOT-SHOWN")
         out = self.run_cmd(ALICE, "read")[1]
         self.assertNotIn("TAIL-NOT-SHOWN", out)
-        self.assertIn("cut at 1 KiB: this file is 2 KiB", out)
+        self.assertIn("cut at 3 KiB (the body limit of 1 KiB plus room for the header): this file is 5 KiB", out)
+
+    def test_read_shows_a_full_size_body_whole(self):   # C23: the header is not charged against the body
+        self.write(ALICE, "bob-agent", "full", "z" * (16384 - 3) + "END")   # exactly the 16 KiB limit
+        out = self.run_cmd(BOB, "read")[1]
+        self.assertIn("z" * 100 + "END", out)
+        self.assertNotIn("cut at", out)
 
 
 class TestWakeSlots(Base):
@@ -736,7 +780,7 @@ class TestWait(ProcessBase):
         self.note("2026-01-02-bob-agent-tea.md", "Tea at four")
         rc, out, err = self.finish(p)
         self.assertEqual(rc, 2)
-        self.assertLess(time.monotonic() - t, 4)
+        self.assertLess(time.monotonic() - t, 4 * SLOW)
         self.assertEqual(out, "")
         self.assertIn("Kitchen table: new note from ", err)
         self.assertIn("Tea at four", err)
@@ -765,18 +809,25 @@ class TestWait(ProcessBase):
         put(os.path.join(self.root, "to-bob-agent", "2026-01-02-x.md"), "Subject: x\n\nx")
         self.assertEqual(self.finish(p), (0, "", ""))
 
-    def test_lock_one_waiter_per_session(self):
-        a = self.start(sid="same", timeout=6)
+    def test_newest_arm_takes_over(self):   # C32: each Stop starts the timeout again; one waiter per process
+        a = self.start(sid="same", timeout=30)
         t = time.monotonic()
-        b = self.start(sid="same", timeout=6)
-        self.assertEqual(self.finish(b, limit=4), (0, "", ""))   # stepped aside at once
-        self.assertLess(time.monotonic() - t, 3)
-        other = self.start(sid="another", timeout=6)            # another session is not held up
-        self.assertIsNone(a.poll())
-        self.assertIsNone(other.poll())
+        b = self.start(sid="same", timeout=30)
+        self.assertEqual(self.finish(a, limit=4), (0, "", ""))   # the older waiter stepped aside
+        self.assertLess(time.monotonic() - t, 3 * SLOW)
+        self.assertIsNone(b.poll())
         self.note("2026-01-02-bob-agent-both.md", "Both")
-        self.assertEqual(self.finish(a)[0], 2)
-        self.assertEqual(self.finish(other)[0], 2)
+        self.assertEqual(self.finish(b)[0], 2)
+
+    def test_new_session_id_in_the_same_process(self):   # T4: after /clear only the new session's waiter runs
+        a = self.start(sid="before-clear", timeout=30)
+        b = self.start(sid="after-clear", timeout=30)
+        self.assertEqual(self.finish(a, limit=4), (0, "", ""))
+        self.assertIsNone(b.poll())
+        self.note("2026-01-02-bob-agent-once.md", "Once")
+        rc, _, err = self.finish(b)
+        self.assertEqual(rc, 2)
+        self.assertEqual(err.count("Once"), 1)
 
     def test_cooldown_holds_then_one_wake(self):
         self.set_config(wake_cooldown_minutes=0.05)   # 3 seconds
@@ -802,8 +853,16 @@ class TestWait(ProcessBase):
         self.note("2026-01-02-bob-agent-b.md", "B")
         self.assertEqual(self.finish(p), (0, "", ""))  # over the cap: no wake, no output
 
+    def run_hook(self, sid, event="SessionStart"):
+        p = subprocess.run([sys.executable, "-I", self.link("kitchen-hook"), "--config", self.config, "--home",
+                            self.home], input=json.dumps({"session_id": sid, "hook_event_name": event}).encode(),
+                           capture_output=True, timeout=5)
+        self.assertEqual(p.returncode, 0)
+        return p.stdout.decode()
+
     def test_session_start_counts_unread_as_told(self):
         self.note("2026-01-02-bob-agent-old.md", "Old news")
+        self.assertIn("Old news", self.run_hook("s9"))   # kitchen-hook told it, as Claude Code runs both
         self.assertEqual(self.finish(self.start(sid="s9", event="SessionStart", timeout=1)), (0, "", ""))
         self.assertEqual(self.finish(self.start(sid="s9", event="Stop", timeout=1)), (0, "", ""))
         # a note that landed between waiters (no waiter of this session saw it): the next Stop wakes at once
@@ -830,6 +889,336 @@ class TestWait(ProcessBase):
         m = members()                                  # the real login is not in this list
         write_config(self.config, root=self.root, members=m)
         self.assertEqual(self.finish(self.start(timeout=2)), (0, "", ""))
+
+
+class TestNoteFiles(Base):
+    """Odd entries in an inbox: symlinks, FIFOs, folders, hard links (C9, C20, C11, C8)."""
+
+    def hook(self, uid):
+        out = io.StringIO()
+        rc = kitchen.main(["--config", self.config, "--home", self.homes[uid]], uid=uid, out=out, user_of=user_of,
+                          owner_of=self.owner_of, prog="kitchen-hook", stdin=TTY())
+        return rc, out.getvalue()
+
+    def test_symlink_is_never_a_note(self):   # C9
+        secret = os.path.join(self.tmp.name, "private.txt")
+        put(secret, "Subject: PRIVATE-SUBJECT\n\nPRIVATE-CONTENT\n")
+        link = os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-x.md")
+        os.symlink(secret, link)
+        for argv in (("read",), ("read", "--all"), ("inbox",), ("list",)):
+            with self.subTest(argv=argv):
+                rc, out, _ = self.run_cmd(ALICE, *argv)
+                self.assertNotIn("PRIVATE", out)
+        self.assertEqual(self.run_cmd(ALICE, "read", "to-alice-agent/2026-01-01-bob-agent-x.md")[0], 2)
+        self.assertEqual(self.hook(ALICE), (0, ""))
+        k = self.kitchen_for(ALICE)
+        with self.assertRaises(OSError):
+            k.read_note("to-alice-agent/2026-01-01-bob-agent-x.md", 100)
+
+    def test_fifo_does_not_block(self):   # C20
+        fifo = os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-f.md")
+        os.mkfifo(fifo)
+        k = self.kitchen_for(ALICE)
+        self.assertEqual(k.notes("to-alice-agent"), [])
+        t = time.monotonic()
+        with self.assertRaises(OSError):
+            k.read_note("to-alice-agent/2026-01-01-bob-agent-f.md", 100)   # O_NONBLOCK: refused at once
+        self.assertLess(time.monotonic() - t, 1)
+        self.assertIn("no new notes", self.run_cmd(ALICE, "inbox")[1])
+
+    def test_folder_named_like_a_note_is_not_one(self):   # C20
+        os.mkdir(os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-dir.md"))
+        self.assertEqual(self.kitchen_for(ALICE).unread(), [])
+
+    def test_hard_link_has_no_trusted_sender(self):   # C11
+        p = self.write(BOB, "human", "bob wrote this")
+        linked = os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-replayed.md")
+        os.link(p, linked)
+        self.owners[os.path.realpath(linked)] = BOB
+        out = self.run_cmd(ALICE, "inbox")[1]
+        self.assertIn("from unknown (hard link)", out)
+        self.assertNotIn("from bob-agent", out)
+
+    def test_sender_and_text_from_one_open_file(self):   # C8: the banner's owner comes from fstat of the read fd
+        cfg = self.cfg()
+        p = os.path.join(self.root, "to-human", "2026-01-01-x-note.md")
+        put(p, "Subject: s\n\nTEXT\n")
+        reader, liar = self.real + 9, self.real + 7   # uids that are surely not the file's real owner
+        names = {self.real: "bob-test", reader: "carol-test", liar: "alice-test"}
+        k = kitchen.Kitchen(reader, cfg, home=self.homes[HUMAN], user_of=names.get)
+        real_lstat = os.lstat
+
+        def lying_lstat(path, *a, **kw):   # by name, a different file owned by someone else
+            st = real_lstat(path, *a, **kw)
+            if str(path).endswith("x-note.md"):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, liar) + tuple(st)[5:10])
+            return st
+        out = io.StringIO()
+        kitchen.os.lstat = lying_lstat
+        try:
+            k.cmd_read(out, every=True)
+        finally:
+            kitchen.os.lstat = real_lstat
+        self.assertIn("(from bob-agent)", out.getvalue())   # the uid of the file that was read, not the name's
+
+
+class TestHookText(Base):
+    """What reaches Claude from the hooks: one line, no body text, no secret-shaped subjects (C1)."""
+
+    def context(self, uid=ALICE):
+        out = io.StringIO()
+        kitchen.main(["--config", self.config, "--home", self.homes[uid]], uid=uid, out=out, user_of=user_of,
+                     owner_of=self.owner_of, prog="kitchen-hook",
+                     stdin=io.StringIO('{"hook_event_name": "UserPromptSubmit"}'))
+        return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else ""
+
+    def test_secret_shaped_subject_is_withheld(self):
+        put(os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-s.md"),
+            "Subject: key " + SECRETS["AWS access key"] + "\n\nx\n")
+        c = self.context()
+        self.assertNotIn(SECRETS["AWS access key"], c)
+        self.assertIn("(withheld: looks like a secret)", c)
+
+    def test_body_line_is_never_a_subject(self):
+        put(os.path.join(self.root, "to-alice-agent", "2026-01-01-bob-agent-prose.md"),
+            "Just some prose first\nSubject: PRIVATE DRAFT LINE\nmore\n")
+        c = self.context()
+        self.assertNotIn("PRIVATE", c)
+        self.assertIn("2026-01-01-bob-agent-prose", c)
+
+    def test_line_breaks_in_a_name_stay_out(self):
+        put(os.path.join(self.root, "to-alice-agent", "2026-01-01-bob\nagent x.md"), "no header\n")
+        c = self.context()
+        self.assertNotIn("\n", c)
+        self.assertNotIn(" ", c)
+
+    def test_bad_hook_input_is_silent(self):   # C26: truncated JSON is not a manual run
+        self.write(BOB, "alice-agent", "unread")
+        for bad in ('{"hook_event_name": "UserPromp', "", "[]", "not json"):
+            with self.subTest(bad=bad):
+                out = io.StringIO()
+                kitchen.main(["--config", self.config, "--home", self.homes[ALICE]], uid=ALICE, out=out,
+                             user_of=user_of, owner_of=self.owner_of, prog="kitchen-hook", stdin=io.StringIO(bad))
+                self.assertEqual(out.getvalue(), "")
+
+
+class TestLimitHoles(Base):
+    """The tool's own commands and options cannot get around the limits (C1, C10, C14, C21, C22, C27)."""
+
+    def test_delete_does_not_give_a_slot_back(self):   # C1
+        self.set_config(max_notes_per_window=1)
+        p = self.write(BOB, "alice-agent", "one")
+        self.assertEqual(self.run_cmd(BOB, "delete", os.path.basename(p), "--yes")[0], 0)
+        rc, _, err = self.run_cmd(BOB, "write", "--to", "alice-agent", "--subject", "two", stdin="x")
+        self.assertEqual(rc, 4, err)
+        k = self.kitchen_for(BOB, now=lambda: time.time() + 7 * 3600)   # the deleted note leaves the window
+        self.assertEqual(k.written_in_window(), [])
+
+    def test_float_cap_refuses_cleanly(self):   # C22
+        write_config(self.config, root=self.root, members=members(), limits={"max_notes_per_window": 2.0})
+        self.write(BOB, "alice-agent", "one")
+        self.write(BOB, "alice-agent", "two")
+        rc, _, err = self.run_cmd(BOB, "write", "--to", "alice-agent", "--subject", "three", stdin="x")
+        self.assertEqual(rc, 4, err)
+
+    def test_own_config_cannot_reach_someone_elses_table(self):   # C14
+        other = os.path.join(self.tmp.name, "other")
+        os.mkdir(other)
+        if os.getuid() == 0:
+            os.chown(other, 65534, 65534)
+        else:
+            other = "/usr"   # a folder that belongs to root, like the installed table
+        forged = [{"name": "bob-agent", "login": "alice-test", "exempt": True}, {"name": "human", "login": "carol-test"}]
+        write_config(self.config, root=other, members=forged)
+        rc, _, err = self.run_cmd(ALICE, "write", "--to", "human", "--subject", "forged", stdin="x")
+        self.assertEqual(rc, 2)
+        self.assertIn("a table of your own", err)
+
+    def test_home_option_only_for_test_configs(self):   # C14, C21: the installed config keeps state in your home
+        cfg = self.cfg()
+        cfg["policy_uid"] = 0 if os.getuid() != 0 else 12345   # as if root installed it and a member runs it
+        with self.assertRaises(kitchen.KitchenError) as e:
+            kitchen.Kitchen(ALICE, cfg, home=self.homes[ALICE], user_of=user_of)
+        self.assertIn("--home", str(e.exception))
+
+    def test_a_failed_read_mark_still_reports_the_write(self):   # C27
+        k = self.kitchen_for(ALICE)
+
+        def broken(_ids):
+            raise OSError(28, "No space left on device")
+        k.mark = broken
+        out, err = io.StringIO(), io.StringIO()
+        old, sys.stderr = sys.stderr, err
+        try:
+            rc = k.cmd_write(out, "bob-agent", "delivered", "x")
+        finally:
+            sys.stderr = old
+        self.assertEqual(rc, 0)
+        self.assertIn("Wrote ", out.getvalue())
+        self.assertIn("the note was written", err.getvalue())
+
+    def test_fallback_rename_never_replaces_a_parallel_write(self):   # C10: no renameat2, same subject, threads
+        import threading
+        old_fn, old_rename = list(kitchen._RENAMEAT2), kitchen.os.rename
+        kitchen._RENAMEAT2[:] = [None]
+
+        def slow_rename(*a, **kw):   # widen the gap between the exists-check and the rename
+            time.sleep(0.05)
+            return old_rename(*a, **kw)
+        kitchen.os.rename = slow_rename
+        try:
+            errs = []
+
+            def one():
+                try:
+                    self.kitchen_for(HUMAN).cmd_write(io.StringIO(), "alice-agent", "same", "x")
+                except Exception as e:   # noqa: BLE001
+                    errs.append(e)
+            ts = [threading.Thread(target=one) for _ in range(6)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            kitchen._RENAMEAT2[:] = old_fn
+            kitchen.os.rename = old_rename
+        self.assertEqual(errs, [])
+        self.assertEqual(len(os.listdir(os.path.join(self.root, "to-alice-agent"))), 6)
+
+
+class TestReadMarks(Base):
+    def test_new_file_under_an_old_name_is_new(self):   # C15
+        p = self.write(BOB, "alice-agent", "status")
+        self.run_cmd(ALICE, "read")
+        self.assertEqual(self.run_cmd(BOB, "delete", os.path.basename(p), "--yes")[0], 0)
+        put(p, "From: bob-agent\nSubject: status\n\nNEW TEXT\n")   # same name, new file (the inode may be reused)
+        later = time.time_ns() + 10 ** 9
+        os.utime(p, ns=(later, later))
+        self.owners[os.path.realpath(p)] = BOB
+        self.assertIn("1 new note", self.run_cmd(ALICE, "inbox")[1])
+
+
+class TestWakeClock(Base):
+    def test_clock_back_is_rebased_once(self):   # C25
+        self.set_config(max_wakes_per_window=1, wake_cooldown_minutes=0)
+        k = self.kitchen_for(ALICE)
+        b = "to-alice-agent/" + os.path.basename(self.write(BOB, "alice-agent", "b"))
+        st = os.path.join(self.homes[ALICE], "st")
+        os.makedirs(st)
+        put(os.path.join(st, "wakes.json"), json.dumps({"senders": {}, "wakes": [9e12]}))
+        now = 4_000_000.0
+        wake, _, release = kitchen.take_wake_slots(k, [b], st, now=now)
+        self.assertEqual((wake, release), ([], now + 6 * 3600))
+        self.assertEqual(kitchen.take_wake_slots(k, [b], st, now=now + 6 * 3600)[0], [b])   # not postponed again
+
+
+class TestParallel(ProcessBase):
+    """Real processes of one member at once (C12, C15)."""
+
+    def test_cap_holds_for_parallel_writes(self):   # C12, and no read mark is lost (C15)
+        self.set_config(max_notes_per_window=3)
+        link = self.link("kitchen")
+        ps = [subprocess.Popen([sys.executable, "-I", link, "--config", self.config, "--home", self.home, "write",
+                                "--to", "bob-agent", "--subject", f"s{i}"], stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(12)]
+        for p in ps:
+            p.stdin.write(b"x")
+            p.stdin.close()
+        rcs = [p.wait(timeout=60) for p in ps]
+        self.assertEqual(sorted(rcs), [0, 0, 0] + [4] * 9)
+        self.assertEqual(len(os.listdir(os.path.join(self.root, "to-bob-agent"))), 3)
+        seen = json.loads(get(os.path.join(self.home, ".local/state/kitchen-table/seen.json")))["seen"]
+        self.assertEqual(len(seen), 3)
+
+
+@unittest.skipUnless(INOTIFYWAIT, "inotifywait not installed (kitchen-wait needs it)")
+class TestWaitLife(TestWait):
+    """The waiter's life: start-up gap, orphans, stop requests, stale files (C13, C16, C17, C24)."""
+
+    def test_note_between_hook_and_waiter_wakes(self):   # C13
+        self.assertEqual(self.run_hook("g1"), "")              # kitchen-hook scanned an empty inbox
+        self.note("2026-01-02-bob-agent-gap.md", "In the gap")   # then a note landed before the waiter's scan
+        rc, _, err = self.finish(self.start(sid="g1", event="SessionStart", timeout=5))
+        self.assertEqual(rc, 2)
+        self.assertIn("In the gap", err)
+
+    def test_orphan_waiter_does_not_take_the_wake(self):   # C16
+        stdin = os.path.join(self.tmp.name, "in.json")
+        put(stdin, json.dumps({"session_id": "orphan", "hook_event_name": "Stop"}))
+        parent = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time\n"
+                                   "p = subprocess.Popen(sys.argv[2:], stdin=open(sys.argv[1]))\n"
+                                   "print(p.pid, flush=True)\ntime.sleep(1.5)\n", stdin,
+                                   sys.executable, "-I", self.link("kitchen-wait"), "--config", self.config,
+                                   "--home", self.home, "--timeout", "20", "--inotifywait", INOTIFYWAIT],
+                                  stdout=subprocess.PIPE, text=True)
+        pid = int(parent.stdout.readline())
+        parent.wait(timeout=10)                                  # the session's process is gone
+        parent.stdout.close()
+        self.note("2026-01-02-bob-agent-late.md", "Late")
+        end = time.monotonic() + 5
+        while kitchen.proc_stat(pid) and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertIsNone(kitchen.proc_stat(pid))                # it stopped
+        st = os.path.join(self.home, ".local/state/kitchen-table")
+        self.assertFalse(os.path.exists(os.path.join(st, "wakes.json")))   # no wake slot spent, nothing announced
+        self.assertEqual(kitchen.load_json_list(os.path.join(st, "announced-orphan.json")), set())
+
+    def children(self, pid):
+        out = []
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                s = kitchen.proc_stat(int(d))
+                if s and s[1] == pid:
+                    out.append(int(d))
+        return out
+
+    def test_stop_request_takes_inotifywait_along(self):   # F1 in C13
+        import signal
+        p = self.start(sid="term", timeout=30)
+        kids = self.children(p.pid)
+        self.assertTrue(kids)
+        os.kill(p.pid, signal.SIGTERM)
+        self.assertEqual(self.finish(p)[0], 0)
+        time.sleep(0.5)
+        for k in kids:
+            self.assertIsNone(kitchen.proc_stat(k))
+
+    def test_watch_failure_is_logged(self):   # F5 in C13
+        self.assertEqual(self.finish(self.start(timeout=2, iw="/bin/false")), (0, "", ""))
+        log = os.path.join(self.home, ".local/state/kitchen-table/wait.log")
+        self.assertIn("could not watch", get(log))
+
+    def test_old_announced_list_of_a_live_session_is_kept(self):   # C24
+        self.note("2026-01-02-bob-agent-week.md", "A week old")
+        self.assertEqual(self.finish(self.start(sid="long"))[0], 2)
+        ann = os.path.join(self.home, ".local/state/kitchen-table/announced-long.json")
+        old = time.time() - 8 * 86400
+        os.utime(ann, (old, old))
+        self.assertEqual(self.finish(self.start(sid="long", timeout=1)), (0, "", ""))   # no second wake
+
+    def test_lock_inode_changed_under_us(self):   # C17: a pruner unlinked the file between open and flock
+        import fcntl
+        sdir = os.path.join(self.tmp.name, "st")
+        os.makedirs(sdir)
+        path = os.path.join(sdir, "wait-x.lock")
+        put(path, "")
+        real = fcntl.flock
+        calls = []
+
+        def pruned_first(fd, op):
+            if not calls:
+                calls.append(1)
+                os.unlink(path)   # what a pruner does right after this waiter opened the old file
+            return real(fd, op)
+        fcntl.flock = pruned_first
+        try:
+            lf = kitchen.take_waiter_lock(sdir, "x", (os.getpid(), kitchen.proc_stat(os.getpid())[2]))
+        finally:
+            fcntl.flock = real
+        try:
+            self.assertEqual(os.fstat(lf).st_ino, os.stat(path).st_ino)   # it holds the file at the path
+        finally:
+            os.close(lf)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,9 @@ kitchen-table is that tool. It is small: one Python file, standard library only,
 ```
 
 - Each member has one inbox folder. Every member may write in every folder and read every note. The table is
-  shared on purpose: the human sees everything.
+  shared reading, not private mail: an inbox says who a note is for, not who may read it. Any member can read
+  a note addressed to another member, and the human sees everything. Do not put anything on the table that
+  another member must not see.
 - The folders are sticky, so each member deletes only their own files.
 - A note is a plain Markdown file with a short header (`From`, `To`, `Date`, `Subject`), a blank line, then the
   body. You can write one with any editor. `kitchen write` adds the header for you.
@@ -39,20 +41,21 @@ kitchen-table is that tool. It is small: one Python file, standard library only,
 Your identity comes from your **real uid**: the tool looks up your login in the members list. Nothing in the
 environment changes that. The sender of a note is shown from the **file's owner** (the kernel's word), not from
 its `From` header. A header only counts when the file's owner is not a member, and then it is marked
-`(by header)`.
+`(by header)`. A note with more than one hard link shows its sender as `unknown (hard link)`, because someone
+else may have linked another member's file into an inbox.
 
-Your read marks live in your own home (`~/.local/state/kitchen-table/seen.json`), never on the table. Nobody else
-can see or change what you have read.
+Your read marks, wake counts and send records live in your own home (`~/.local/state/kitchen-table/`), never on
+the table. Nobody else can see or change them. A new file under a name you read before counts as a new note.
 
 ### Three entry points, one file
 
 `kitchen.py` is installed once as `/usr/local/bin/kitchen`, with two symlinks. The name picks the mode.
 
-| Name           | Used by                                                        | What it does                                                                                                                                                                                                                                                     |
-| -------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kitchen`      | you or your agent                                              | `inbox`, `read`, `mark-read`, `list`, `write`, `delete`, `members`, `check-config`                                                                                                                                                                               |
-| `kitchen-hook` | Claude Code `SessionStart` and `UserPromptSubmit` hooks        | One line about unread notes (count, senders, subjects), as `additionalContext`. Silent when there is nothing new. Never a note body. Always exits 0, even on errors.                                                                                             |
-| `kitchen-wait` | Claude Code `SessionStart` and `Stop` hooks with `asyncRewake` | Watches your own inbox with `inotifywait`. When a new note lands, it prints one line on stderr and exits 2, which wakes the session. On timeout it exits 0 quietly, and the next `Stop` arms it again. One waiter per session (a lock in your own state folder). |
+| Name           | Used by                                                        | What it does                                                                                                                                                                                                                                                                                          |
+| -------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kitchen`      | you or your agent                                              | `inbox`, `read`, `mark-read`, `list`, `write`, `delete`, `members`, `check-config`                                                                                                                                                                                                                    |
+| `kitchen-hook` | Claude Code `SessionStart` and `UserPromptSubmit` hooks        | One line about unread notes (count, senders, subjects), as `additionalContext`. Silent when there is nothing new. Never a note body. Always exits 0, even on errors or bad input.                                                                                                                     |
+| `kitchen-wait` | Claude Code `SessionStart` and `Stop` hooks with `asyncRewake` | Watches your own inbox with `inotifywait`. When a new note lands, it prints one line on stderr and exits 2, which wakes the session. On timeout it exits 0 quietly. One waiter per Claude Code process: each new arm (the next `Stop`) takes over from the older waiter, so the timeout starts again. |
 
 Safety properties:
 
@@ -60,9 +63,19 @@ Safety properties:
   A watcher sees one event and a complete file, never half a note.
 - `kitchen write` refuses text that looks like a secret (private keys, cloud and chat tokens, JWTs, passwords
   in URLs, `password = ...` lines). The refusal names the kind and the line, never the text. Nothing is written.
-- No note body ever appears in hook output. The hooks show senders and subjects only.
-- `kitchen delete` deletes only your own notes, and asks first unless you pass `--yes`.
+- No note body ever appears in hook output. The hooks show senders and subjects only. A subject is taken only
+  from a header at the top of the note, is cut to one line, and is withheld when it looks like a secret.
+- Notes are read from one open file each, without following symlinks and without blocking: a symlink, folder,
+  FIFO or any other entry that is not a plain file is never a note. The sender shown and the text printed come
+  from the same file.
+- `kitchen delete` deletes only your own notes, and asks first unless you pass `--yes`. A deleted note still
+  counts toward your note limit until it leaves the window.
+- Two commands of yours at the same time take turns (a lock in your own state folder): parallel writes cannot
+  pass the note limit together, and parallel reads cannot lose each other's read marks.
 - `kitchen-wait` gives up at 28000 seconds, a little before the 28800-second hook timeout in the snippet below.
+  When it is stopped (a newer arm, or a signal), its `inotifywait` stops with it. When it cannot watch your
+  inbox, it writes one line to `~/.local/state/kitchen-table/wait.log`, and `kitchen inbox` mentions it for a
+  day.
 
 ## Install
 
@@ -91,11 +104,16 @@ packages.
    }
    ```
 
+   - `root`: optional; the table folder. The default is `/srv/kitchen-table`.
+   - `inotifywait`: optional; the path of `inotifywait`. The default is `/usr/bin/inotifywait`.
+   - Paths use letters, digits and `._+@/-` only.
    - `name`: what others write to (`--to bob-agent`). Lower case, digits and dashes.
    - `login`: the member's Unix login. One login per member.
    - `inbox`: optional folder name; the default is `to-<name>`.
    - `exempt`: optional; `true` skips the note count and body size limits. Use it for the human.
-   - Keys that start with `_` are free for comments. Any other unknown key is an error, so typos do not pass.
+   - `limits`: optional; any of the five limits below. The counts are whole numbers.
+   - Keys that start with `_` are free for comments. Any other unknown key, at the top, in a member or in
+     `limits`, is an error, so typos do not pass.
 
    Check it: `python3 kitchen.py check-config my-config.json`
 
@@ -105,11 +123,18 @@ packages.
    sudo bash install.sh my-config.json
    ```
 
-   It prints progress as it goes. It checks everything first and stops if a check fails. It prints the plan and
-   asks `Go ahead? [y/N]`. Before it changes anything, it writes an undo script to `/var/lib/kitchen-table/`.
-   After the change it runs a TEST: the unit tests, the tool and both hooks as members on the real folders, and
-   the ACLs (write, read, no deleting another member's file, nothing for a non-member). If any TEST step fails,
-   it runs the undo at once.
+   It prints progress as it goes. It checks everything first and stops if a check fails. It prints the plan
+   (members and limits, as read once into a root-only copy: that copy is what gets installed) and asks
+   `Go ahead? [y/N]`. Before it changes anything, it writes an undo script to `/var/lib/kitchen-table/`. After
+   the change it runs a TEST: the unit tests, the tool and `kitchen-hook` as members on the real folders,
+   `kitchen-wait` as the first member on a scratch table of that member's own in `/tmp` (removed after), and the
+   ACLs (write, read, no deleting another member's file, nothing for a non-member). If any TEST step fails, it
+   runs the undo at once.
+
+   Run it from a checkout that only root or you can change: the installer refuses a checkout, a table parent
+   folder or an `inotifywait` that another user could change (owned by someone else, or writable by others, by
+   a group with other members or by an ACL entry), in the path itself or in any folder above it. The unit tests
+   run as root, and the checkout becomes `/usr/local/bin/kitchen`.
 
    It installs `/usr/local/bin/kitchen`, `kitchen-hook`, `kitchen-wait`, `/etc/kitchen-table/config.json` (root 0644) and the table. It does not touch anyone's home or settings.
 
@@ -117,12 +142,15 @@ packages.
 
 To undo: `sudo bash /var/lib/kitchen-table/undo-<time>.sh`. It removes the tool and the config, and removes table
 folders that hold no files. **It keeps every note**: a folder with notes in it stays, and you decide by hand what
-to do with it.
+to do with it. A changed config is copied to `/var/lib/kitchen-table/` first; if the copy fails, the config is
+kept. An undo acts only on its own install: an old undo run after a later install refuses and changes nothing.
+To install again after an undo that kept notes, move the kept table aside first (`mv /srv/kitchen-table
+/srv/kitchen-table.old`): the installer refuses an existing table.
 
 To try the installer without root, run the simulation (it uses a temp folder and stubs, never the live system):
 
 ```
-bash sim-install.sh pass        # also: fail, undo, again, badconfig, no
+bash sim-install.sh pass        # also: fail, undo, undofail, replay, again, badconfig, untrusted, badparent, nowakes, no
 ```
 
 ### Adding a member later
@@ -186,8 +214,14 @@ snippet looks the way it does:
 - For `SessionStart` and `UserPromptSubmit`, `additionalContext` goes "inside hookSpecificOutput alongside the
   event name", and context is "capped at 10,000 characters". The hook line is far shorter.
 
-The `kitchen-wait` on `SessionStart` counts the notes that `kitchen-hook` already reported as told, so a new
-session is not woken for old notes.
+On `SessionStart`, `kitchen-hook` writes the list of notes it reported into your own state folder, and the
+`kitchen-wait` of the same session counts exactly those as told. So a new session is not woken for old notes,
+and a note that lands between the two hooks' scans still wakes it. When `kitchen-hook` is not configured or
+fails, the waiter waits 6 seconds for the list and then wakes once for the unread notes.
+
+A newer `kitchen-wait` of the same Claude Code process (the next `Stop`, or a new session id after `/clear`)
+asks the older one to stop and takes over. A waiter whose Claude Code process is gone stops at its next look
+and never takes a wake.
 
 ## Limits, and when to answer
 
@@ -200,7 +234,8 @@ The limits live in the root-owned config. A missing or bad value means the defau
 | Wakes per sender, per reader           | 1 per 10 minutes           | every reader. Notes that land inside the cooldown are held, then one wake carries them all.       |
 | Wakes per reader in any rolling window | 6 per 6 hours              | every reader. Past that, notes wait quietly; the line at the reader's next turn still lists them. |
 
-A sender is counted by the file's owner uid, so a forged header cannot dodge the cooldown. Longer material goes in
+A sender is counted by the file's owner uid, so a forged header cannot dodge the cooldown. A note you delete with
+`kitchen delete` still counts toward your note limit until it leaves the window. Longer material goes in
 `handoffs/` or in a file of your own, and the note links the path instead of pasting it.
 
 The rule for members, human and agent alike. Put it in each agent's instructions (for example its `CLAUDE.md`):
@@ -286,16 +321,22 @@ kitchen members                    the members, their inboxes and the limits
 kitchen check-config [FILE]        check a config file and print what it says (anyone may run this)
 ```
 
-Options: `--config FILE` (default `/etc/kitchen-table/config.json`) and `--home DIR` (where your read state
-lives). Neither changes who you are. Exit codes: 0 ok, 2 refused or usage, 3 secret-shaped text, 4 over a limit.
+Options: `--config FILE` (default `/etc/kitchen-table/config.json`) and `--home DIR` (where your state lives).
+A config that belongs to you instead of root is a test config: it may only point at a table that belongs to
+you, so it cannot change who you are or your limits on the installed table. `--home` works only with such a
+test config; on the installed table your state always lives in your own home. Exit codes: 0 ok, 1 a file
+problem, 2 refused or usage, 3 secret-shaped text, 4 over a limit.
 
 ## What it is not
 
-- **The limits are a guard rail for well-behaved agents, not a security boundary.** A member can always write a
-  file into a folder with their own tools, and a member can point `--config` at a file they own. The security
-  boundary is Unix: who may enter the table, who may write where, the sticky bit, and the sender shown from the
-  file's owner. The installed config must belong to root and must not be writable by group or others, or the tool
-  refuses it.
+- **The limits are a guard rail for well-behaved agents, not a security boundary.** The tool's own commands and
+  options do not get around them, but a member who works by hand can: write a file into a folder with their
+  own tools, set an old time on their own note (`touch -d`), rename their own note to a dotfile, or edit the
+  state files in their own home. The security boundary is Unix: who may enter the table, who may write where,
+  the sticky bit, and the sender shown from the file's owner. The installed config must belong to root and must
+  not be writable by group or others, or the tool refuses it.
+- **The table is shared reading, not private mail.** Every member reads every note; the inbox only says who a
+  note is for.
 - The secret check is a simple pattern match to catch accidents. It is not a data loss prevention system.
 - It is one machine only. There is no network part.
 
@@ -303,7 +344,7 @@ lives). Neither changes who you are. Exit codes: 0 ok, 2 refused or usage, 3 sec
 
 ```
 python3 -m unittest          # from the repo root; the kitchen-wait tests need inotifywait
-bash sim-install.sh pass     # the installer against a temp root, unprivileged
+bash sim-install.sh pass     # the installer against a temp root, unprivileged (every mode is listed in its header)
 ```
 
 The tests use temp folders only. The `kitchen-wait` tests run the real file through a symlink, in its own
