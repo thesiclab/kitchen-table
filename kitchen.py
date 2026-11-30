@@ -57,6 +57,13 @@ STATE_REL = os.path.join(".local", "state", "kitchen-table")
 MAX_BODY = 256 * 1024                   # hard ceiling, even for exempt members
 MAX_SUBJECT = 120
 MAX_CONFIG = 1024 * 1024
+# Your own state files (read marks, wake history, announced and told lists) are written only by this tool, as you, in
+# your own 0700 folder: nobody else can put a big file there, so the cap only guards against a file of your own gone
+# wrong. It is far above anything the tool writes in practice (a read mark is about 165 bytes, so 64 MiB holds about
+# 400,000 marks: years of notes at the most every limit allows), and the tool never writes a state file it could not
+# read back (write_state refuses first, with a message). The stdlib has no streaming JSON parser, and a cap that
+# fails loudly and recoverably is safer than none.
+MAX_STATE = 64 * 1024 * 1024
 HEAD_BYTES = 2048                       # the header is read from the first bytes of a note only
 READ_SLACK = 2048                       # `read` prints the body limit plus this much room for the header
 DEFAULTS = {
@@ -173,12 +180,24 @@ def parse_header(head):
 
 def read_state_json(path):
     """JSON from a file in your own state folder, opened without blocking: a FIFO or another odd file put there is
-    an error (OSError), never a hang (the installer's TEST runs the tool as each member)."""
+    an error (OSError), never a hang (the installer's TEST runs the tool as each member). Up to MAX_STATE, its own
+    limit (not the config's): a bigger file is an error that says so, never JSON cut short."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError(22, "not a regular file", path)
-        return json.loads(f.read(MAX_CONFIG + 1).decode("utf-8"))
+        raw = f.read(MAX_STATE + 1)
+    if len(raw) > MAX_STATE:
+        raise OSError(27, f"larger than {MAX_STATE // (1024 * 1024)} MiB", path)   # EFBIG
+    return json.loads(raw.decode("utf-8"))
+
+
+def state_text(data, **kw):
+    """The JSON text of a state file, refused (OSError) when read_state_json could not read it back."""
+    text = json.dumps(data, **kw)
+    if len(text.encode("utf-8")) > MAX_STATE:
+        raise OSError(27, f"a state file would be larger than {MAX_STATE // (1024 * 1024)} MiB; not written")
+    return text
 
 
 _RENAMEAT2 = []
@@ -532,12 +551,16 @@ class Kitchen:
         return os.path.join(self.state_dir, name)
 
     def write_state(self, name, data):
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         path = self.state_path(name)
+        try:   # first: a file it could not read back is never written
+            text = state_text(data, indent=1, sort_keys=True)
+        except OSError as e:
+            raise KitchenError(f"kitchen: cannot save {path}: {e.strerror}", 1) from None
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         tmp = f"{path}.tmp.{os.getpid()}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
+            f.write(text)
         os.replace(tmp, path)
 
     def load_deleted(self):
@@ -569,11 +592,12 @@ class Kitchen:
             return seen if isinstance(seen, dict) else {}
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
             if strict:
                 raise
-            print(f"kitchen: {self.state} is unreadable; treating every note as unread (it is rewritten on the next "
-                  "mark)", file=sys.stderr)
+            why = f" ({e.strerror})" if isinstance(e, OSError) and e.strerror else ""
+            print(f"kitchen: {self.state} is unreadable{why}; treating every note as unread (it is rewritten on the "
+                  "next mark)", file=sys.stderr)
             return {}
 
     def save_seen(self, seen):
@@ -589,8 +613,18 @@ class Kitchen:
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.now()))
             for r, nid in ids.items():
                 v = seen.get(r)
-                if not (isinstance(v, dict) and v.get("id") and v["id"] == nid):   # new, replaced or an old mark
-                    seen[r] = {"at": stamp, "id": nid}
+                old = v.get("id") if isinstance(v, dict) else None
+                if old == nid:
+                    continue
+                if old:
+                    # A slower command of yours that read an older note under this name never replaces the mark for
+                    # the note that is there now (a parallel read of the replacement saved it first).
+                    try:
+                        if note_id(self.lstat_note(r)) == old:
+                            continue
+                    except OSError:
+                        pass
+                seen[r] = {"at": stamp, "id": nid}   # new, replaced or an old mark
             self.save_seen(seen)
 
     def unread(self, seen=None):
@@ -626,7 +660,9 @@ class Kitchen:
             raise KitchenError(f"kitchen: no note named {clean(name)!r}" if not hits else
                                f"kitchen: {clean(name)!r} is in more than one folder; say which: " + clean(", ".join(hits)))
         p = name if os.path.isabs(name) else os.path.join(self.root, name)
-        real = os.path.realpath(p)
+        # The folder part is resolved; the last part never is: a symlink named like a note is not a note (notes()
+        # lists regular files only), so it is refused, never followed to the note it points at.
+        real = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
         rel = os.path.relpath(real, self.root)
         fo, _, n = rel.partition("/")
         if rel.startswith("..") or fo not in self.folders or "/" in n or n not in self.notes(fo):
@@ -666,7 +702,26 @@ class Kitchen:
                 print(f"Note: kitchen-wait could not watch your inbox in the last day (see {log}).", file=out)
         except OSError:
             pass
+        why = self.state_dir_problem()
+        if why:
+            print(f"Note: cannot keep your read state in {self.state_dir} ({why}): kitchen read, mark-read and "
+                  "kitchen-wait need it.", file=out)
         return 0
+
+    def state_dir_problem(self):
+        """Why your state folder cannot be used (it is missing and cannot be made, or you cannot write in it), or
+        None. Looks only; makes nothing."""
+        d = self.state_dir
+        while not os.path.lexists(d):
+            parent = os.path.dirname(d)
+            if parent == d:
+                return "no folder on the way to it exists"
+            d = parent
+        if not os.path.isdir(d):
+            return f"{d} is not a folder"
+        if not os.access(d, os.W_OK | os.X_OK):
+            return f"you cannot write in {d}"
+        return None
 
     def cmd_read(self, out, target=None, every=False, show=True):
         if target:
@@ -696,7 +751,7 @@ class Kitchen:
                 cut = len(raw) > limit
                 text = raw[:limit].decode("utf-8", "replace")
                 print(f"===== {name}  (from {d['sender']}) =====", file=out)
-                print(clean(text).rstrip("\n"), file=out)
+                print(quote_markers(clean(text).rstrip("\n")), file=out)
                 if cut:
                     print(f"----- cut at {limit // 1024} KiB (the body limit of {self.max_body() // 1024} KiB plus "
                           f"room for the header): this file is {st.st_size // 1024} KiB. Open it with your own "
@@ -783,13 +838,17 @@ class Kitchen:
                     f.write(text)
                     f.flush()
                     os.fsync(f.fileno())
-                for i in range(1, 100):   # rename that never replaces: an existing note is never overwritten
-                    cand = f"{base}.md" if i == 1 else f"{base}-{i}.md"
+                # A rename that never replaces: an existing note is never overwritten. The numbered names come
+                # first; any member can make files in an inbox, so when all of them are taken (by anyone) a random
+                # suffix follows, which nobody can take ahead of time.
+                cands = [f"{base}.md"] + [f"{base}-{i}.md" for i in range(2, 100)] + \
+                    [f"{base}-{os.urandom(6).hex()}.md" for _ in range(8)]
+                for cand in cands:
                     if rename_noreplace(tmp, cand, dfd, dfd):
                         name = cand
                         break
                 else:
-                    raise KitchenError("kitchen: 99 notes with that name today; change the subject", 1)
+                    raise KitchenError("kitchen: no free name for that note in the folder; change the subject", 1)
                 st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
             finally:
                 try:
@@ -871,6 +930,17 @@ class Kitchen:
         return line, [self.key(r) for r in u]
 
 
+BANNER_LIKE = re.compile(r"\s*(?:=====|-----)")
+
+
+def quote_markers(text):
+    """A note's text for `read`: a line that starts like the tool's own banner or cut line (===== or -----, after
+    any blank space) gets "> " in front, so a body can never print a line that passes for another note's banner and
+    its kernel-backed sender. Unicode line and paragraph separators count as line breaks here."""
+    lines = re.split("\n|\u2028|\u2029", text)
+    return "\n".join("> " + ln if BANNER_LIKE.match(ln) else ln for ln in lines)
+
+
 def is_seen(seen, rel, nid):
     """A read mark counts for the same note only: a new file under an old name is unread again."""
     v = seen.get(rel)
@@ -879,15 +949,16 @@ def is_seen(seen, rel, nid):
     if isinstance(v, dict) and v.get("id") and nid:
         return v["id"] == nid
     # A mark without an identity (version 1 stored only the time it was read, "%Y-%m-%dT%H:%M:%S" local time):
-    # it covers a file that was last changed before that time, so a note written under the same name later is
-    # unread again. Reading it then stores a mark with an identity.
+    # it covers a file that was last changed before the second that time names began. A change inside that second
+    # may be a replacement made after the read, so it counts as unread: seeing a note once more is better than
+    # never seeing a replacement. Reading it then stores a mark with an identity.
     at = v.get("at") if isinstance(v, dict) else v
     try:
         read_at = time.mktime(time.strptime(at, "%Y-%m-%dT%H:%M:%S"))
         changed = int(nid.split(":")[1]) / 1e9
     except (TypeError, ValueError, IndexError, OverflowError):
         return True   # no usable time or identity: the mark counts, as before
-    return changed < read_at + 1
+    return changed < read_at
 
 
 def describe_config(cfg, out, tsv=False):
@@ -1040,6 +1111,13 @@ def hook(opts, uid, out, user_of, owner_of, stdin=None):
             return 0
         event = info.get("hook_event_name")
         k = Kitchen(uid, load_config(opts["config"]), home=opts["home"], user_of=user_of, owner_of=owner_of)
+        if event == "SessionStart":
+            # A told list says what THIS run put in the context: an older one (a start whose waiter never took it)
+            # goes first, so when this run fails its waiter finds no list and wakes for the unread notes.
+            try:
+                os.unlink(k.state_path(f"told-{session_id(info)}.json"))
+            except OSError:
+                pass
         line, told = k.hook_line()
         if event == "SessionStart":   # tell this session's waiter what the context line told (even nothing)
             try:
@@ -1161,7 +1239,10 @@ def take_waiter_lock(sdir, sid, owner):
         break
     # Waiters of this process under another session id (after /clear), looked for only now that this arm holds
     # its own lock and its record is written: of two arms that overlap, the one that looks last sees the other's
-    # held lock, so one of them always steps aside. The newer arm (start time, then pid) stays.
+    # held lock, so one of them always steps aside. The newer arm (start time, then pid) stays, and it waits until
+    # each older one it stopped has ended (as a same-session arm waits for the lock): an older arm may be in the
+    # middle of a wake, and what it announced must be final before this arm reads it (announced_by_others).
+    stopped = []
     for n in os.listdir(sdir):
         if not (n.startswith("wait-") and n.endswith(".lock")) or n == mine:
             continue
@@ -1182,7 +1263,54 @@ def take_waiter_lock(sdir, sid, owner):
                 os.close(lf)
                 return None
             stop_waiter(h)
+            stopped.append(n)
+    give_up = time.monotonic() + LOCK_GRACE
+    for n in stopped:
+        try:
+            fd = os.open(os.path.join(sdir, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue   # gone: that arm ended
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break   # it ended
+                except BlockingIOError:
+                    if time.monotonic() > give_up:
+                        os.close(lf)
+                        return None
+                    time.sleep(0.05)
+        finally:
+            os.close(fd)
     return lf
+
+
+def announced_by_others(sdir, sid, owner):
+    """{session id: announced keys} of the waiters of this same Claude Code process under other session ids (a lock
+    file names the process it served). Read once before this arm takes over and once after (take_waiter_lock waits
+    for each older arm it stopped to end): what was added in between was announced by an older arm in the middle of
+    a wake while this arm armed, and that wake reached this same process, so this arm does not wake for it again.
+    Older announcements are not taken over: after a /clear the new context never saw them."""
+    out = {}
+    try:
+        names = os.listdir(sdir)
+    except OSError:
+        return out
+    for n in names:
+        if not (n.startswith("wait-") and n.endswith(".lock")) or n == f"wait-{sid}.lock":
+            continue
+        try:
+            fd = os.open(os.path.join(sdir, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                h = parse_holder(os.pread(fd, 200, 0))
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        if h and tuple(h["owner"]) == tuple(owner):
+            other = n[len("wait-"):-len(".lock")]
+            out[other] = load_json_list(os.path.join(sdir, f"announced-{other}.json"))
+    return out
 
 
 def set_pdeathsig(parent):
@@ -1268,6 +1396,7 @@ def wait(opts, uid, user_of, owner_of, stdin=None):
         os.makedirs(sdir, mode=0o700, exist_ok=True)
         prune_wait_files(sdir, keep=sid)
         owner = session_owner()
+        before = announced_by_others(sdir, sid, owner)
         lf = take_waiter_lock(sdir, sid, owner)
         if lf is None:
             return 0
@@ -1275,6 +1404,8 @@ def wait(opts, uid, user_of, owner_of, stdin=None):
         folder = os.path.join(k.root, k.inbox_folder())
         ann_path = os.path.join(sdir, f"announced-{sid}.json")
         announced = load_json_list(ann_path)
+        for other, keys in announced_by_others(sdir, sid, owner).items():
+            announced |= keys - before.get(other, set())
         if os.path.exists(ann_path):
             os.utime(ann_path)   # this session is alive: its announced list is not old
 
@@ -1418,10 +1549,11 @@ def take_wake_slots(k, new, sdir, now=None):
                 senders[keys[r]] = now
             wakes.append(now)   # one wake, however many notes and senders it carries
         if wake or clamped:
+            text = state_text({"senders": senders, "wakes": wakes}, sort_keys=True)
             tmp = f"{path}.tmp.{os.getpid()}"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             with os.fdopen(fd, "w") as f:
-                json.dump({"senders": senders, "wakes": wakes}, f, sort_keys=True)
+                f.write(text)
             os.replace(tmp, path)
         if release == float("inf"):
             release = None
@@ -1478,10 +1610,11 @@ def load_json_list(path):
 
 
 def save_json_list(path, items):
+    text = state_text(sorted(items))
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(sorted(items), f)
+        f.write(text)
     os.replace(tmp, path)
 
 
@@ -1525,6 +1658,10 @@ def prune_wait_files(sdir, days=7, keep=None):
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        continue
+                    # Another pruner may have unlinked this inode after it was opened here, and a waiter made and
+                    # locked a new file at the path: remove only the file that is locked here.
+                    if os.stat(p, follow_symlinks=False).st_ino != os.fstat(fd).st_ino:
                         continue
                     os.unlink(p)
                 finally:

@@ -22,8 +22,8 @@
 # be writable by others. This cannot protect install.sh itself (it runs before it checks): keep the checkout where
 # only root or you can change it. The sources and the config are copied once into a root-only folder in /tmp.
 #
-# Needs: Linux, python3 (3.8 or later), inotifywait (package inotify-tools), setfacl and getfacl (package acl),
-# flock and runuser (util-linux), a file system with POSIX ACLs. The script checks for them and installs no packages.
+# Needs: Linux, python3 (3.8 or later), inotifywait (inotify-tools), setfacl and getfacl (acl), flock and runuser
+# (util-linux), timeout (coreutils), a file system with POSIX ACLs. The script checks for them, installs no packages.
 # The undo script lands in /var/lib/kitchen-table/. It keeps every note: a folder with notes in it stays.
 #
 # Simulation (unprivileged, never touches the system): bash sim-install.sh [mode] (see its header for the modes)
@@ -84,11 +84,23 @@ trusted_uid() { local u; for u in "${TRUST_UIDS[@]}"; do [[ "$1" == "$u" ]] && r
 # fully resolved one). Nobody else means: not others (a sticky world-writable folder such as /tmp is not trusted
 # either), not a group with an untrusted member, not a named ACL entry for an untrusted user or group. With
 # "sticky", a sticky folder owned by a trusted uid may be writable by others: nobody but its owner can rename or
-# remove the trusted entry below it (for the root-only staging folder in /tmp). Prints the first problem.
+# remove the trusted entry below it (for the root-only staging folder in /tmp). With "parent", the path is a folder
+# the installer will create things in: its default ACL (what new entries inherit) must not let anyone else write
+# either. A group may write only when it is root's group or the primary group of a trusted user, and every member
+# the system lists is trusted: the user list (getpwall) of a directory service can be incomplete, so a group
+# nobody is listed in proves nothing. Prints the first problem.
 TRUST_PY="$(cat <<'PY'
 import grp, os, pwd, stat, struct, sys
-stop, trusted, path, sticky_ok = sys.argv[1], {int(u) for u in sys.argv[2].split(",")}, sys.argv[3], sys.argv[4] == "1"
-USERS = pwd.getpwall()
+stop, trusted, path, mode = sys.argv[1], {int(u) for u in sys.argv[2].split(",")}, sys.argv[3], sys.argv[4]
+sticky_ok, parent = mode == "sticky", mode == "parent"
+# the simulation can stand in for a directory service that lists nobody (it never runs this way for real)
+USERS = [] if len(sys.argv) > 5 and sys.argv[5] == "noenum" else pwd.getpwall()
+def primary_gid(uid):
+    try:
+        return pwd.getpwuid(uid).pw_gid
+    except KeyError:
+        return None
+TRUSTED_GIDS = {0} | {primary_gid(u) for u in trusted} - {None}
 def name(uid):
     try:
         return pwd.getpwuid(uid).pw_name
@@ -99,15 +111,34 @@ def group_ok(gid):
         g = grp.getgrgid(gid)
     except KeyError:
         return False, str(gid)
+    if gid not in TRUSTED_GIDS:
+        return False, f"group {g.gr_name} (only root's group or a trusted user's own group may write: not every member of a group can be listed)"
     users = {p.pw_uid for p in USERS if p.pw_name in g.gr_mem or p.pw_gid == gid}
     bad = sorted(name(u) for u in users - trusted)
     return not bad, f"group {g.gr_name} (members: {', '.join(bad)})"
-def acl(p):
+def acl(p, kind="access"):
     try:
-        raw = os.getxattr(p, "system.posix_acl_access", follow_symlinks=False)
+        raw = os.getxattr(p, f"system.posix_acl_{kind}", follow_symlinks=False)
     except OSError:
         return []
     return [struct.unpack_from("<HHI", raw, 4 + 8 * i) for i in range((len(raw) - 4) // 8)]
+def check_default(d, st):
+    """What a new entry made in folder d inherits (its default ACL): no write for an untrusted user or group, nor
+    for others."""
+    entries = acl(d, "default")
+    mask = next((perm for tag, perm, _ in entries if tag == 0x10), 7)
+    for tag, perm, i in entries:
+        if tag == 0x20 and perm & 2:
+            fail(f"{d}: its default ACL makes what is created in it writable by others")
+        if not (perm & mask) & 2:
+            continue
+        if tag == 0x02 and i not in trusted:
+            fail(f"{d}: its default ACL lets {name(i)} write in what is created in it")
+        if tag in (0x04, 0x08):
+            gid = i if tag == 0x08 else (st.st_gid if st.st_mode & 0o2000 else os.getegid())
+            good, who = group_ok(gid)
+            if not good:
+                fail(f"{d}: its default ACL lets {who} write in what is created in it")
 def fail(msg):
     print(msg)
     sys.exit(1)
@@ -178,34 +209,47 @@ while todo:
             todo = target.split("/") + todo
         continue
     cur = nxt
+if parent:
+    st = os.stat(cur)
+    if stat.S_ISDIR(st.st_mode):
+        check_default(cur, st)
 sys.exit(0)
 PY
 )"
 trusted_chain() {
-	local stop="/" uids
+	local stop="/" uids enum=()
 	[[ "$SIMULATE" == 1 && ("$1" == "$ROOT" || "$1" == "$ROOT"/*) ]] && stop="$ROOT"
+	[[ "$SIMULATE" == 1 && "${SIM_NSS_NO_ENUM:-}" == 1 ]] && enum=(noenum)
 	uids="$(IFS=,; echo "${TRUST_UIDS[*]}")"
-	python3 -I -c "$TRUST_PY" "$stop" "$uids" "$1" "${2:-0}"
+	python3 -I -c "$TRUST_PY" "$stop" "$uids" "$1" "${2:-plain}" "${enum[@]}"
 }
-# check_trusted WHAT PATH [sticky]: the whole way to the path, symlinks and their targets included, is trusted.
+# check_trusted WHAT PATH [sticky|parent]: the whole way to the path, symlinks and their targets included, is
+# trusted (see trusted_chain for sticky and parent).
 check_trusted() {
 	local why
-	why="$(trusted_chain "$2" "$([[ "${3:-}" == sticky ]] && echo 1 || echo 0)")" || { fail "$1: $why"; return 0; }
+	why="$(trusted_chain "$2" "${3:-plain}")" || { fail "$1: $why"; return 0; }
 	ok "$1: $2 (owned by root or you, nobody else can change it or a folder on the way to it)"
 }
 nearest_existing() { local d="$1"; while [[ ! -e "$d" ]]; do d="$(dirname -- "$d")"; done; printf '%s' "$d"; }
 
 # Every command run as a member goes through here: without fd 9, the install lock, so no member process ever
 # holds a handle to root's lock file (from /proc/PID/fd it could hold the lock and block every later install).
-as_member() { local u="$1"; shift; runuser -u "$u" -- "$@" 9>&-; }
+# And with a deadline: a member may stop or slow a process that runs as them, and root holds the install lock
+# while it waits, so after MEMBER_TIMEOUT seconds the command is ended (SIGTERM, then SIGKILL 5 s later, which
+# also ends a stopped process) and counts as failed.
+MEMBER_TIMEOUT=60
+[[ "$SIMULATE" == 1 && -n "${SIM_MEMBER_TIMEOUT:-}" ]] && MEMBER_TIMEOUT="$SIM_MEMBER_TIMEOUT"
+as_member() { local u="$1"; shift; timeout -k 5 "$MEMBER_TIMEOUT" runuser -u "$u" -- "$@" 9>&-; }
 MADE_TABLE=0                     # 1 once this run created the table: only then are TEST files of its own there
 cleanup() {
 	if [[ -n "$WPID" ]]; then kill "$WPID" 2>/dev/null || true; wait "$WPID" 2>/dev/null || true; WPID=""; fi
 	if [[ -n "$SCR" ]]; then as_member "${LOGINS[0]}" sh -c 'rm -rf -- "$1"' sh "$SCR" >/dev/null 2>&1 || true; SCR=""; fi
 	if [[ "$MADE_TABLE" == 1 && -d "${TABLE:-}" && ! -L "${TABLE:-}" ]]; then
-		for f in "${FOLDERS[@]}"; do rm -f -- "$TABLE/$f/.kitchen-acl-test-$TS"; done   # unlink only: never follows
+		# unlink only, never follows; a member may have put a folder there: it stays (and so does the folder that
+		# holds it, as the undo keeps any folder that is not empty), and the cleanup and the undo still run
+		for f in "${FOLDERS[@]}"; do rm -f -- "$TABLE/$f/.kitchen-acl-test-$TS" 2>/dev/null || true; done
 	fi
-	if [[ -n "$STAGE" && -d "$STAGE" ]]; then rm -rf -- "$STAGE"; STAGE=""; fi
+	if [[ -n "$STAGE" && -d "$STAGE" ]]; then rm -rf -- "$STAGE" || true; STAGE=""; fi
 }
 undo_now() {
 	if [[ "$APPLIED" == 1 ]]; then
@@ -214,8 +258,9 @@ undo_now() {
 		bash "$UNDO" --yes 2>&1 | sed 's/^/    /' || echo "    WARN the undo did not finish: sudo bash $UNDO"
 	fi
 }
-die() { echo "STOP: $*" >&2; cleanup; undo_now; exit 1; }
-on_exit() { local rc=$?; cleanup; [[ $rc -ne 0 ]] && undo_now; exit "$rc"; }
+# The way out never stops half way: no failed step in the cleanup may skip the undo (set -e is off from here).
+die() { set +e; echo "STOP: $*" >&2; cleanup; undo_now; exit 1; }
+on_exit() { local rc=$?; set +e; cleanup; [[ $rc -ne 0 ]] && undo_now; exit "$rc"; }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 LOGINS=(); NAMES=(); INBOXES=(); FOLDERS=()
@@ -232,8 +277,8 @@ else fail "python3 3.8 or later is missing"; fi
 SOURCES=(install.sh kitchen.py tests/__init__.py tests/test_kitchen.py)
 for s in "${SOURCES[@]}"; do [[ -f "$HERE/$s" && ! -L "$HERE/$s" ]] || fail "$s missing next to install.sh (or a symlink)"; done
 [[ -x /usr/bin/python3 ]] && ok "/usr/bin/python3 exists (the tool's first line)" || fail "/usr/bin/python3 missing (the tool's first line names it)"
-for c in setfacl getfacl flock runuser realpath; do
-	command -v "$c" >/dev/null && ok "$c found" || fail "$c missing (setfacl and getfacl: package acl; flock, runuser: util-linux)"
+for c in setfacl getfacl flock runuser realpath timeout; do
+	command -v "$c" >/dev/null && ok "$c found" || fail "$c missing (setfacl and getfacl: package acl; flock, runuser: util-linux; realpath, timeout: coreutils)"
 done
 stop_if_failed
 # The checkout runs as root (the unit tests) and becomes /usr/local/bin/kitchen: nobody else may be able to change it.
@@ -309,7 +354,8 @@ for i in "${!LOGINS[@]}"; do
 done
 if [[ -x "$IW" ]]; then check_trusted "inotifywait (the unit tests run it as root)" "$IW"
 else fail "$IW missing (install inotify-tools, or set inotifywait in the config)"; fi
-for p in "$BIN" "$ETC" "$STATE"; do check_trusted "the folder for $p" "$(nearest_existing "$p")"; done
+# what mkdir -p and cp make there inherits the folder's default ACL: checked too ("parent")
+for p in "$BIN" "$ETC" "$STATE"; do check_trusted "the folder for $p" "$(nearest_existing "$p")" parent; done
 stop_if_failed
 mkdir -p "$STATE"
 chmod 0700 "$STATE"
@@ -391,7 +437,10 @@ if [[ -f "\$C" ]]; then
 fi
 [[ $ETC_NEW == 1 && "\$CONF_GONE" == 1 ]] && rmdir $(q "$ETC") 2>/dev/null && echo "removed $(q "$ETC")"
 T=$(q "$TABLE")
-if [[ -d "\$T" && ! -L "\$T" && "\$(stat -c %u "\$T")" == $OWNER_UID ]]; then
+# The table is this install's only when it is the very folder it made (device and inode, recorded right after the
+# mkdir), not another folder put at the same path since.
+TID="\$(cat $(q "$STATE/table-$TS.id") 2>/dev/null)"
+if [[ -d "\$T" && ! -L "\$T" && "\$(stat -c %u "\$T")" == $OWNER_UID && -n "\$TID" && "\$(stat -c %d:%i "\$T")" == "\$TID" ]]; then
 	for f in$(printf ' %q' "${FOLDERS[@]}"); do
 		d="\$T/\$f"
 		[[ -d "\$d" && ! -L "\$d" ]] || continue
@@ -404,8 +453,8 @@ if [[ -d "\$T" && ! -L "\$T" && "\$(stat -c %u "\$T")" == $OWNER_UID ]]; then
 		echo "KEPT \$T (it still holds folders with notes). Check them, then remove the folder by hand if wanted."
 		echo "     To install again, move it aside first (for example: mv \$T \$T.old): install.sh refuses an existing table."
 	fi
-elif [[ -e "\$T" || -L "\$T" ]]; then echo "KEPT \$T: it is not the folder this install made (not a folder, or another owner)"; fi
-rm -f "\$M"
+elif [[ -e "\$T" || -L "\$T" ]]; then echo "KEPT \$T: it is not the folder this install made (not a folder, another owner, or another folder put there since)"; fi
+rm -f "\$M" $(q "$STATE/table-$TS.id")
 echo "Members remove kitchen-hook and kitchen-wait from their own Claude Code settings; this undo does not touch them."
 echo "Undone: kitchen-table ($TS)."
 EOF
@@ -434,6 +483,7 @@ chmod 0644 "$CONF.new.$TS"
 mv -f "$CONF.new.$TS" "$CONF"
 info "b. $CONF"
 mkdir "$TABLE"
+stat -c %d:%i "$TABLE" >"$STATE/table-$TS.id"   # the undo acts only on this very folder
 MADE_TABLE=1
 chown root:root "$TABLE"
 setfacl -b -k "$TABLE"   # drop any ACL inherited from the parent: only the entries below may exist
@@ -457,6 +507,13 @@ TF=0
 t_ok() { info "ok   $*"; }
 t_fail() { info "FAIL $*"; TF=$((TF + 1)); }
 as() { local u="$1"; shift; as_member "$u" "$@" >/dev/null 2>&1; }
+# A new file made as a member: O_CREAT|O_EXCL never follows a symlink and refuses anything already at the path.
+# Any member can put an entry in a table folder and the TEST file's name is predictable, so touch (which follows
+# a symlink as that member, to wherever it points) is never used there.
+CREATE_PY='# kitchen-test-create
+import os, sys
+os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC, 0o640))'
+as_create() { as "$1" /usr/bin/python3 -I -c "$CREATE_PY" "$2"; }
 LOG="$STATE/test-$TS"
 mkdir -p "$LOG"
 info "unit tests (about a minute), from the root-only copy"
@@ -469,7 +526,11 @@ out="$("$BIN/kitchen" "${KA[@]}" members 2>&1)" && t_ok "kitchen members reads t
 for i in "${!LOGINS[@]}"; do
 	want="Kitchen table for "; [[ "$SIMULATE" == 1 ]] || want+="${NAMES[$i]}:"
 	out="$(as_member "${LOGINS[$i]}" "$BIN/kitchen" "${KA[@]}" inbox 2>&1 || true)"
-	[[ "$out" == "$want"* ]] && t_ok "kitchen inbox as ${LOGINS[$i]}: ${out%%$'\n'*}" || t_fail "kitchen inbox as ${LOGINS[$i]}: ${out%%$'\n'*}"
+	# the member's read state must be keepable too: without it kitchen read and kitchen-wait fail (the waiter in
+	# silence), while inbox and kitchen-hook work
+	statenote="$(grep -m1 'cannot keep your read state' <<<"$out" || true)"
+	if [[ "$out" == "$want"* && -z "$statenote" ]]; then t_ok "kitchen inbox as ${LOGINS[$i]}: ${out%%$'\n'*}"
+	else t_fail "kitchen inbox as ${LOGINS[$i]}: ${statenote:-${out%%$'\n'*}}"; fi
 	hook_out="$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"kitchen-test"}' \
 		| as_member "${LOGINS[$i]}" "$BIN/kitchen-hook" "${KA[@]}" 2>"$LOG/hook.err")" && hook_rc=0 || hook_rc=$?
 	if [[ "$hook_rc" == 0 && ! -s "$LOG/hook.err" ]] && { [[ -z "$hook_out" ]] || printf '%s' "$hook_out" | python3 -I -c '
@@ -510,7 +571,7 @@ rc=0; printf '{"hook_event_name":"SessionStart","session_id":"kitchen-test"}' | 
 [[ "$rc" == 0 && ! -s "$LOG/wait-arm.err" ]] && t_ok "kitchen-wait as $A: a SessionStart arm times out quietly" \
 	|| t_fail "kitchen-wait as $A: rc $rc on a quiet timeout (see $LOG/wait-arm.err)"
 { printf '{"hook_event_name":"Stop","session_id":"kitchen-test"}' | as_member "$A" "$BIN/kitchen-wait" \
-	"${SA[@]}" --timeout 20 >/dev/null 2>"$LOG/wait-wake.err" \
+	"${SA[@]}" --timeout 20 >"$LOG/wait-wake.out" 2>"$LOG/wait-wake.err" \
 	&& echo 0 >"$LOG/wait-wake.rc" || echo $? >"$LOG/wait-wake.rc"; } &
 WPID=$!
 sleep 2
@@ -519,9 +580,10 @@ as_member "$A" sh -c 'printf "From: install TEST\nSubject: kitchen-wait install 
 wait "$WPID" || true
 WPID=""
 rc="$(cat "$LOG/wait-wake.rc" 2>/dev/null || echo none)"
-if [[ "$rc" == 2 ]] && grep -q 'Kitchen table: new note from .*kitchen-wait install TEST' "$LOG/wait-wake.err" && ! grep -q 'TEST-BODY' "$LOG/wait-wake.err"; then
-	t_ok "kitchen-wait as $A: a new note woke it with exit 2 and one line, no body"
-else t_fail "kitchen-wait as $A: rc $rc, stderr: $(head -c 200 "$LOG/wait-wake.err" 2>/dev/null)"; fi
+if [[ "$rc" == 2 ]] && [[ "$(wc -l <"$LOG/wait-wake.err")" == 1 && ! -s "$LOG/wait-wake.out" ]] \
+	&& grep -q '^Kitchen table: new note from .*kitchen-wait install TEST' "$LOG/wait-wake.err" && ! grep -q 'TEST-BODY' "$LOG/wait-wake.err"; then
+	t_ok "kitchen-wait as $A: a new note woke it with exit 2 and one line on stderr, no body, nothing on stdout"
+else t_fail "kitchen-wait as $A: rc $rc, stderr ($(wc -l <"$LOG/wait-wake.err" 2>/dev/null) lines): $(head -c 200 "$LOG/wait-wake.err" 2>/dev/null), stdout: $(head -c 100 "$LOG/wait-wake.out" 2>/dev/null)"; fi
 as_member "$A" sh -c 'rm -rf -- "$1"' sh "$SCR" && SCR="" || t_fail "could not remove the scratch table $SCR as $A"
 # the ACLs: B writes in every folder and every other member reads it there (each folder's default ACL, not only
 # the first inbox's); in A's inbox A cannot delete B's file and B can. The table is shared reading on purpose:
@@ -529,7 +591,7 @@ as_member "$A" sh -c 'rm -rf -- "$1"' sh "$SCR" && SCR="" || t_fail "could not r
 B="${LOGINS[1]}"
 for fo in "${FOLDERS[@]}"; do
 	f="$TABLE/$fo/.kitchen-acl-test-$TS"
-	as "$B" touch "$f" && t_ok "$B writes in $fo/" || { t_fail "$B cannot write in $fo/"; continue; }
+	as_create "$B" "$f" && t_ok "$B writes a new file in $fo/" || { t_fail "$B cannot write a new file in $fo/ (or something was there already)"; continue; }
 	for r in "${LOGINS[@]}"; do
 		[[ "$r" == "$B" ]] && continue
 		as "$r" test -r "$f" && t_ok "$r reads $B's file in $fo/" || t_fail "$r cannot read $B's file in $fo/"
@@ -540,9 +602,9 @@ as "$A" rm -f "$f" || true
 [[ -e "$f" ]] && t_ok "$A cannot delete $B's file" || t_fail "$A deleted $B's file (sticky bit missing?)"
 as "$B" rm -f "$f" || true
 [[ -e "$f" ]] && t_fail "$B cannot delete their own file" || t_ok "$B deletes their own file"
-for fo in "${FOLDERS[@]}"; do rm -f -- "$TABLE/$fo/.kitchen-acl-test-$TS"; done
-as "$A" touch "$TABLE/handoffs/.kitchen-acl-test-$TS" && t_ok "$A writes in handoffs" || t_fail "$A cannot write in handoffs"
-rm -f -- "$TABLE/handoffs/.kitchen-acl-test-$TS"
+for fo in "${FOLDERS[@]}"; do rm -f -- "$TABLE/$fo/.kitchen-acl-test-$TS" || true; done
+as_create "$A" "$TABLE/handoffs/.kitchen-acl-test-$TS" && t_ok "$A writes a new file in handoffs" || t_fail "$A cannot write a new file in handoffs (or something was there already)"
+rm -f -- "$TABLE/handoffs/.kitchen-acl-test-$TS" || true
 if getent passwd nobody >/dev/null 2>&1 && [[ " ${LOGINS[*]} " != *" nobody "* ]]; then
 	as nobody test -x "$TABLE" && t_fail "nobody (not a member) can enter $TABLE" || t_ok "a non-member (nobody) cannot enter $TABLE"
 fi

@@ -62,7 +62,8 @@ note written under that name later shows as unread, and reading it stores a mark
 Safety properties:
 
 - `kitchen write` writes a note whole: a temp file, then one atomic rename that never replaces an existing note.
-  A watcher sees one event and a complete file, never half a note.
+  A watcher sees one event and a complete file, never half a note. When the dated name and its numbered forms
+  (`-2` to `-99`) are all taken (any member can make files in an inbox), the name gets a random suffix instead.
 - `kitchen write` refuses text that looks like a secret (private keys, cloud and chat tokens, JWTs, passwords
   in URLs, `password = ...` lines). The refusal names the kind and the line, never the text. Nothing is written.
 - No note body ever appears in hook output. The hooks show senders and subjects only. A subject is taken only
@@ -71,12 +72,20 @@ Safety properties:
   FIFO or any other entry that is not a plain file is never a note. The sender shown and the text printed come
   from the same file. A note's name is another member's text: everything printed (names, subjects, bodies) has
   its control characters replaced, the C1 range U+0080 to U+009F included, so a note cannot forge a `read`
-  banner or send escape sequences to your terminal. One note you cannot open does not stop `read` from printing
-  the others; it names that note and exits 1.
+  banner or send escape sequences to your terminal. A body line that starts like a banner or the cut line
+  (`=====` or `-----`, after any blank space) is printed with `> ` in front, so a body cannot pass for another
+  note and its sender either. One note you cannot open does not stop `read` from printing the others; it names
+  that note and exits 1.
+- A note you name by its path is never reached through a symlink: `kitchen read`, `mark-read` and `delete`
+  refuse a symlink named like a note, wherever it points.
 - `kitchen delete` deletes only your own notes, and asks first unless you pass `--yes`. A deleted note still
   counts toward your note limit until it leaves the window.
 - Two commands of yours at the same time take turns (a lock in your own state folder): parallel writes cannot
-  pass the note limit together, and parallel reads cannot lose each other's read marks.
+  pass the note limit together, and parallel reads cannot lose each other's read marks. A slower read of an
+  older note never replaces the read mark of the note that now has its name.
+- Your state files (read marks and the waiter's lists) may grow to 64 MiB, far beyond what years of notes
+  need; the tool never writes one it could not read back, and says so if it would. `kitchen inbox` says when
+  your state folder cannot be made or written, since `read`, `mark-read` and `kitchen-wait` need it.
 - `kitchen-wait` gives up at 28000 seconds, a little before the 28800-second hook timeout in the snippet below.
   When it is stopped (a newer arm, or a signal), its `inotifywait` stops with it. A stop request that comes
   while it is waking you waits until the wake is out. When it cannot start `inotifywait` or watch your
@@ -86,7 +95,8 @@ Safety properties:
 ## Install
 
 Needs Linux, `python3` 3.8 or later at `/usr/bin/python3`, `inotifywait` (package `inotify-tools`), `setfacl` and
-`getfacl` (package `acl`), and a file system with POSIX ACLs. The installer checks for these. It installs no
+`getfacl` (package `acl`), `flock` and `runuser` (util-linux), `timeout` (coreutils), and a file system with POSIX
+ACLs. The installer checks for these. It installs no
 packages.
 
 1. Create one Unix user per agent if you have not yet. The human keeps their own login.
@@ -136,13 +146,17 @@ packages.
    `kitchen-hook` and `kitchen-wait` as the first member on a scratch table of that member's own in `/tmp`
    (removed after: the hook must report a note there, and the waiter must wake for one), and the ACLs (in every
    folder a member writes and every other member reads; no deleting another member's file; nothing for a
-   non-member). If any TEST step fails, it runs the undo at once. No command it runs as a member inherits its
-   lock.
+   non-member; every TEST file is made new, never through an entry a member put there). Each member's
+   `kitchen inbox` must also show that their read state can be kept. If any TEST step fails, it runs the undo at
+   once, even when a cleanup step fails. No command it runs as a member inherits its lock, and each one ends
+   after 60 seconds at most, so a member cannot hold the install up.
 
    Run it from a checkout that only root or you can change. The installer refuses a checkout, a table parent
    folder or an `inotifywait` that another user could change (owned by someone else, or writable by others, by
    a group with other members or by an ACL entry), in the path itself, in any folder on the way to it, and for a
-   symlink on the way to its target too. The unit tests run as root, and the checkout becomes
+   symlink on the way to its target too. Only root's group or a trusted user's own group may have write access:
+   the system cannot always list every member of a group (a directory service may not), so an empty list proves
+   nothing. The folders it will create files in must not pass write access on through a default ACL either. The unit tests run as root, and the checkout becomes
    `/usr/local/bin/kitchen`. The check cannot protect `install.sh` itself: it is already running when it checks,
    so a changed `install.sh` would simply skip the check. Where the checkout lives is the real protection; the
    check of `install.sh` only tells you that the checkout is not safe for the next run. The sources and the config
@@ -156,7 +170,8 @@ packages.
 To undo: `sudo bash /var/lib/kitchen-table/undo-<time>.sh`. It removes the tool and the config, and removes table
 folders that hold no files. **It keeps every note**: a folder with notes in it stays, and you decide by hand what
 to do with it. A changed config is copied to `/var/lib/kitchen-table/` first; if the copy fails, the config is
-kept. An undo acts only on its own install: an old undo run after a later install refuses and changes nothing.
+kept. An undo acts only on its own install: an old undo run after a later install refuses and changes nothing,
+and it touches the table only when it is the very folder that install made (not another one moved there since).
 It takes the install lock before it checks and holds it while it asks, so no install or other undo can run
 between its check and its answer.
 To install again after an undo that kept notes, move the kept table aside first (`mv /srv/kitchen-table
@@ -235,7 +250,9 @@ and a note that lands between the two hooks' scans still wakes it. When `kitchen
 fails, the waiter waits 6 seconds for the list and then wakes once for the unread notes.
 
 A newer `kitchen-wait` of the same Claude Code process (the next `Stop`, or a new session id after `/clear`)
-asks the older one to stop and takes over. A waiter whose Claude Code process is gone stops at its next look
+asks the older one to stop and takes over. It waits until the older one has ended, and a note the older one
+announced in the meantime does not wake the session a second time. On `SessionStart`, `kitchen-hook` first
+removes an older told list, so a list from an earlier start never counts for this one. A waiter whose Claude Code process is gone stops at its next look
 and never takes a wake.
 
 ## Limits, and when to answer

@@ -20,6 +20,17 @@
 #   badlink    inotifywait is a link through a link in a folder others can write: refused, nothing changed
 #   nodefault  one inbox gets no default ACL (notes written there unreadable): the TEST fails and the undo runs
 #   brokenhook kitchen-hook prints nothing whatever happens: the TEST fails (it must report a note) and undoes
+#   acllink   another member put a symlink at a TEST file's path: nothing is created through it, the TEST fails,
+#              the undo runs
+#   acldir    another member put a folder at a TEST file's path: the cleanup cannot remove it, the undo still runs
+#   swaptable pass, then the table is moved aside and another folder put at its path: the undo leaves that one alone
+#   stopmember a member's command is stopped (SIGSTOP) during the TEST: it is ended after a deadline, the TEST fails
+#              and the undo runs (no hang with the install lock held)
+#   rohome     a member's home is read-only and has no state folder yet: the inbox TEST fails and the undo runs
+#   noisywait  kitchen-wait prints an extra line on stdout and stderr when it wakes: the TEST fails and undoes
+#   defaultacl the folder /usr/local/bin will be made in has a default ACL that lets a non-member write: refused
+#   nssgroup   kitchen.py is writable by a group no listed user is in (a directory service may not list them all):
+#              refused at the checks (needs a supplementary group of your own; skipped without one)
 #   no         the answer to "Go ahead?" is n: nothing changed
 # The members are alice-agent (your own login, so the tool and hooks really run), bob-agent and human (fake
 # logins the stubs know). kitchen-wait needs a real inotifywait: SIM_INOTIFYWAIT=<path> or one on PATH.
@@ -101,7 +112,7 @@ chmod 0755 "$S"/*
 INSTALL="$HERE/install.sh"
 run_install() {   # extra args go to install.sh; the output is also kept in $T/install.out
 	set +e
-	SIMULATE=1 ROOT="$R" PATH="$S:$PATH" bash "$INSTALL" "$T/config.json" "$@" 2>&1 | tee "$T/install.out"
+	SIMULATE=1 ROOT="$R" PATH="$S:$PATH" timeout 900 bash "$INSTALL" "$T/config.json" "$@" 2>&1 | tee "$T/install.out"
 	rc=${PIPESTATUS[0]}
 	set -e
 	echo "== exit code: $rc"
@@ -124,7 +135,31 @@ nothing_installed() { [[ ! -e "$R/usr/local/bin/kitchen" && ! -L "$R/usr/local/b
 undo_script() { find "$R/var/lib/kitchen-table" -maxdepth 1 -name 'undo-*.sh' | sort | head -1; }
 
 case "$MODE" in
-pass | undo | undofail | replay | undolock | again | badconfig | nowakes | badlink) run_install --yes ;;
+pass | undo | undofail | replay | undolock | again | badconfig | nowakes | badlink | swaptable) run_install --yes ;;
+acllink) SIM_PLANT="link:$T/victim" run_install --yes ;;
+acldir) SIM_PLANT=dir run_install --yes ;;
+stopmember) SIM_STOP_INBOX="$ME" SIM_MEMBER_TIMEOUT=2 run_install --yes ;;
+rohome) mkdir -m 0500 "$T/ro-home"; SIM_RO_HOME="$T/ro-home" run_install --yes; chmod 0700 "$T/ro-home" ;;
+noisywait) SIM_NOISY_WAIT=1 run_install --yes ;;
+defaultacl)
+	mkdir -p "$R/usr/local"
+	/usr/bin/setfacl -d -m u:nobody:rwx "$R/usr/local" || { echo "STOP: this file system takes no ACLs"; exit 1; }
+	run_install --yes ;;
+nssgroup)
+	G="$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -1 || true)"
+	if [[ -z "$G" ]]; then echo "== SKIP: no supplementary group to test with"; echo "== result: PASS (nssgroup, skipped)"; exit 0; fi
+	C="$(mktemp -d "$HERE/.sim-checkout.XXXXXX")"
+	trap 'rm -rf -- "$C"' EXIT
+	mkdir "$C/tests"
+	cp -- "$HERE/install.sh" "$HERE/kitchen.py" "$C/"
+	cp -- "$HERE/tests/__init__.py" "$HERE/tests/test_kitchen.py" "$C/tests/"
+	chgrp "$G" "$C/kitchen.py"
+	chmod g+w "$C/kitchen.py"
+	if command -v getfacl >/dev/null && [[ "$(getfacl -cp "$C/kitchen.py" 2>/dev/null | grep -c '^[a-z]*:[^:]')" != 0 ]]; then
+		setfacl -m g::rwx "$C/kitchen.py"   # the checkout folder has a default ACL: the owning group needs w there too
+	fi
+	INSTALL="$C/install.sh"
+	SIM_NSS_NO_ENUM=1 run_install --yes ;;
 fail) SIM_FLIP="$ME:rm:.kitchen-acl-test" run_install --yes ;;
 tmpdir) TMPDIR="$T/no-such-folder" run_install --yes ;;
 fifoconfig)
@@ -252,6 +287,49 @@ again)
 	fi ;;
 badconfig)
 	if [[ $first -ne 0 ]] && nothing_installed; then echo "== refused at the checks, nothing changed"; result=0; fi ;;
+acllink)
+	if [[ $first -ne 0 && $first -ne 124 && ! -e "$T/victim" ]] && grep -q 'FAIL .* cannot write a new file in to-alice-agent/' "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out" && [[ ! -e "$R/usr/local/bin/kitchen" ]]; then
+		echo "== nothing was made through the planted symlink; the TEST failed and the undo ran"; result=0
+	else echo "== WRONG: a TEST file must never be made through a symlink another member put there"; fi ;;
+acldir)
+	if [[ $first -ne 0 && $first -ne 124 ]] && grep -q 'Undone: kitchen-table' "$T/install.out" && [[ ! -e "$R/usr/local/bin/kitchen" \
+		&& ! -e "$R/etc/kitchen-table/config.json" && ! -e "$R/var/lib/kitchen-table/installed" && -d "$TABLE/to-alice-agent" ]]; then
+		echo "== the folder at the TEST path stayed, and the undo still ran"; result=0
+	else echo "== WRONG: a failed cleanup step must not skip the undo"; fi ;;
+swaptable)
+	[[ $first -eq 0 ]] || { echo "== WRONG: the install failed"; exit 1; }
+	mv "$TABLE" "$TABLE.moved"
+	mkdir "$TABLE" "$TABLE/to-alice-agent" "$TABLE/to-bob-agent" "$TABLE/to-human" "$TABLE/handoffs"
+	run_undo "$(undo_script)"
+	show
+	if [[ $urc -eq 0 && -d "$TABLE/to-bob-agent" && -d "$TABLE/handoffs" && ! -e "$R/usr/local/bin/kitchen" ]] \
+		&& grep -q "KEPT .*another folder put there since" "$T/undo.out"; then
+		echo "== the undo left the other folder at the table's path alone"; result=0
+	else echo "== WRONG: the undo acted on a folder this install did not make"; fi ;;
+stopmember)
+	if [[ $first -ne 0 && $first -ne 124 ]] && nothing_installed && grep -q "FAIL kitchen inbox as $ME" "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out"; then
+		echo "== the stopped command was ended at its deadline; the TEST failed and the undo ran"; result=0
+	else echo "== WRONG: a stopped member command must not hang the install (exit $first)"; fi ;;
+rohome)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q "FAIL kitchen inbox as $ME: Note: cannot keep your read state" "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out"; then
+		echo "== a member whose read state cannot be kept failed the TEST, and the undo ran"; result=0
+	else echo "== WRONG: a member whose waiter cannot work must fail the TEST"; fi ;;
+noisywait)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q "FAIL kitchen-wait as $ME: rc 2" "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out"; then
+		echo "== a wake with extra output failed the TEST, and the undo ran"; result=0
+	else echo "== WRONG: the wake must be exactly one line on stderr and nothing on stdout"; fi ;;
+defaultacl)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q "FAIL the folder for .*usr/local/bin: .*default ACL lets nobody write" "$T/install.out"; then
+		echo "== refused: what the installer makes there would be writable by a non-member"; result=0
+	else echo "== WRONG: a default ACL that lets others write must be refused"; fi ;;
+nssgroup)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q "FAIL source kitchen.py: .*writable by group .*only root's group" "$T/install.out"; then
+		echo "== refused: a group whose members cannot all be listed is not trusted"; result=0
+	else echo "== WRONG: an empty member list must not prove a group harmless"; fi ;;
 untrusted)
 	if [[ $first -ne 0 ]] && nothing_installed && grep -q 'FAIL source kitchen.py: .*writable by' "$T/install.out"; then
 		echo "== refused: the checkout can be changed by others"; result=0
