@@ -46,6 +46,8 @@ else may have linked another member's file into an inbox.
 
 Your read marks, wake counts and send records live in your own home (`~/.local/state/kitchen-table/`), never on
 the table. Nobody else can see or change them. A new file under a name you read before counts as a new note.
+A read mark from the first release (it stored only the time) still covers a file not changed since then; a
+note written under that name later shows as unread, and reading it stores a mark of the new kind.
 
 ### Three entry points, one file
 
@@ -67,13 +69,17 @@ Safety properties:
   from a header at the top of the note, is cut to one line, and is withheld when it looks like a secret.
 - Notes are read from one open file each, without following symlinks and without blocking: a symlink, folder,
   FIFO or any other entry that is not a plain file is never a note. The sender shown and the text printed come
-  from the same file.
+  from the same file. A note's name is another member's text: everything printed (names, subjects, bodies) has
+  its control characters replaced, the C1 range U+0080 to U+009F included, so a note cannot forge a `read`
+  banner or send escape sequences to your terminal. One note you cannot open does not stop `read` from printing
+  the others; it names that note and exits 1.
 - `kitchen delete` deletes only your own notes, and asks first unless you pass `--yes`. A deleted note still
   counts toward your note limit until it leaves the window.
 - Two commands of yours at the same time take turns (a lock in your own state folder): parallel writes cannot
   pass the note limit together, and parallel reads cannot lose each other's read marks.
 - `kitchen-wait` gives up at 28000 seconds, a little before the 28800-second hook timeout in the snippet below.
-  When it is stopped (a newer arm, or a signal), its `inotifywait` stops with it. When it cannot watch your
+  When it is stopped (a newer arm, or a signal), its `inotifywait` stops with it. A stop request that comes
+  while it is waking you waits until the wake is out. When it cannot start `inotifywait` or watch your
   inbox, it writes one line to `~/.local/state/kitchen-table/wait.log`, and `kitchen inbox` mentions it for a
   day.
 
@@ -127,14 +133,21 @@ packages.
    (members and limits, as read once into a root-only copy: that copy is what gets installed) and asks
    `Go ahead? [y/N]`. Before it changes anything, it writes an undo script to `/var/lib/kitchen-table/`. After
    the change it runs a TEST: the unit tests, the tool and `kitchen-hook` as members on the real folders,
-   `kitchen-wait` as the first member on a scratch table of that member's own in `/tmp` (removed after), and the
-   ACLs (write, read, no deleting another member's file, nothing for a non-member). If any TEST step fails, it
-   runs the undo at once.
+   `kitchen-hook` and `kitchen-wait` as the first member on a scratch table of that member's own in `/tmp`
+   (removed after: the hook must report a note there, and the waiter must wake for one), and the ACLs (in every
+   folder a member writes and every other member reads; no deleting another member's file; nothing for a
+   non-member). If any TEST step fails, it runs the undo at once. No command it runs as a member inherits its
+   lock.
 
-   Run it from a checkout that only root or you can change: the installer refuses a checkout, a table parent
+   Run it from a checkout that only root or you can change. The installer refuses a checkout, a table parent
    folder or an `inotifywait` that another user could change (owned by someone else, or writable by others, by
-   a group with other members or by an ACL entry), in the path itself or in any folder above it. The unit tests
-   run as root, and the checkout becomes `/usr/local/bin/kitchen`.
+   a group with other members or by an ACL entry), in the path itself, in any folder on the way to it, and for a
+   symlink on the way to its target too. The unit tests run as root, and the checkout becomes
+   `/usr/local/bin/kitchen`. The check cannot protect `install.sh` itself: it is already running when it checks,
+   so a changed `install.sh` would simply skip the check. Where the checkout lives is the real protection; the
+   check of `install.sh` only tells you that the checkout is not safe for the next run. The sources and the config
+   are copied into a root-only folder in `/tmp` (never an inherited `TMPDIR`); the config must be a plain file
+   of at most 1 MiB.
 
    It installs `/usr/local/bin/kitchen`, `kitchen-hook`, `kitchen-wait`, `/etc/kitchen-table/config.json` (root 0644) and the table. It does not touch anyone's home or settings.
 
@@ -144,13 +157,15 @@ To undo: `sudo bash /var/lib/kitchen-table/undo-<time>.sh`. It removes the tool 
 folders that hold no files. **It keeps every note**: a folder with notes in it stays, and you decide by hand what
 to do with it. A changed config is copied to `/var/lib/kitchen-table/` first; if the copy fails, the config is
 kept. An undo acts only on its own install: an old undo run after a later install refuses and changes nothing.
+It takes the install lock before it checks and holds it while it asks, so no install or other undo can run
+between its check and its answer.
 To install again after an undo that kept notes, move the kept table aside first (`mv /srv/kitchen-table
 /srv/kitchen-table.old`): the installer refuses an existing table.
 
 To try the installer without root, run the simulation (it uses a temp folder and stubs, never the live system):
 
 ```
-bash sim-install.sh pass        # also: fail, undo, undofail, replay, again, badconfig, untrusted, badparent, nowakes, no
+bash sim-install.sh pass        # every mode is listed in the header of sim-install.sh
 ```
 
 ### Adding a member later
@@ -325,7 +340,8 @@ Options: `--config FILE` (default `/etc/kitchen-table/config.json`) and `--home 
 A config that belongs to you instead of root is a test config: it may only point at a table that belongs to
 you, so it cannot change who you are or your limits on the installed table. `--home` works only with such a
 test config; on the installed table your state always lives in your own home. Exit codes: 0 ok, 1 a file
-problem, 2 refused or usage, 3 secret-shaped text, 4 over a limit.
+problem (for `read`: a note it could not open; the others are printed), 2 refused or usage, 3 secret-shaped
+text, 4 over a limit.
 
 ## What it is not
 

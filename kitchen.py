@@ -69,10 +69,12 @@ DEFAULTS = {
 LIMIT_RANGES = {"window_hours": (0.001, 168), "max_notes_per_window": (0, 1000), "max_wakes_per_window": (0, 1000),
                 "wake_cooldown_minutes": (0, 1440), "max_body_kib": (1, MAX_BODY // 1024)}
 WHOLE_LIMITS = {"max_notes_per_window", "max_wakes_per_window", "max_body_kib"}   # counts: whole numbers only
-NAME_RX = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
-LOGIN_RX = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
-INBOX_RX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-PATH_RX = re.compile(r"^/[A-Za-z0-9._+@/-]*$")   # config paths: no spaces, tabs, line breaks or other surprises
+# Used with fullmatch only: "$" in a Python pattern also matches before a final line break, so a root of
+# "/data/notes\n" or a name of "bob\n" would pass match() and reach the installer's records and paths.
+NAME_RX = re.compile(r"[a-z][a-z0-9-]{0,31}")
+LOGIN_RX = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+INBOX_RX = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+PATH_RX = re.compile(r"/[A-Za-z0-9._+@/-]*")   # config paths: no spaces, tabs, line breaks or other surprises
 DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}-")
 MEMBER_KEYS = {"name", "login", "inbox", "exempt"}
 TOP_KEYS = {"root", "inotifywait", "members", "limits"}
@@ -103,10 +105,12 @@ SECRET_SHAPES = [
         r"(?i)\b(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|client[_-]?secret|"
         r"access[_-]?key)\b[\"']?\s*[:=]\s*[\"']?(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{12,}")),
 ]
-CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-# For one-line labels (subjects, senders, names) that go to hook output: every control character, line break,
-# Unicode line or paragraph separator and direction override.
-UNSAFE_LABEL = re.compile("[\x00-\x1f\x7f\x85  ‎‏‪-‮⁦-⁩]")
+# Control characters for text printed on a terminal: C0 (but tab and line feed), DEL and the C1 range U+0080 to
+# U+009F (a terminal may take U+009B as CSI and U+009D as OSC, just as it takes ESC [ and ESC ]).
+CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# For one-line labels (subjects, senders, names) that go to hook output or a terminal: every control character
+# (C0, DEL, C1), line break, Unicode line or paragraph separator and direction override.
+UNSAFE_LABEL = re.compile("[\x00-\x1f\x7f-\x9f  ‎‏‪-‮⁦-⁩]")
 
 
 class KitchenError(Exception):
@@ -165,6 +169,16 @@ def parse_header(head):
             break
         out[key] = v.strip()
     return out
+
+
+def read_state_json(path):
+    """JSON from a file in your own state folder, opened without blocking: a FIFO or another odd file put there is
+    an error (OSError), never a hang (the installer's TEST runs the tool as each member)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(22, "not a regular file", path)
+        return json.loads(f.read(MAX_CONFIG + 1).decode("utf-8"))
 
 
 _RENAMEAT2 = []
@@ -254,7 +268,7 @@ def parse_config(d):
     paths = {}
     for key, default in (("root", DEFAULT_ROOT), ("inotifywait", DEFAULT_INOTIFYWAIT)):
         v = d.get(key, default)
-        if not isinstance(v, str) or not PATH_RX.match(v) or os.path.normpath(v) == "/":
+        if not isinstance(v, str) or not PATH_RX.fullmatch(v) or os.path.normpath(v) == "/":
             raise ConfigError(f"kitchen: {key} must be an absolute path other than / (letters, digits and ._+@/- "
                               "only)")
         paths[key] = os.path.normpath(v)
@@ -269,12 +283,12 @@ def parse_config(d):
         if extra:
             raise ConfigError(f"kitchen: member {i} has unknown key(s): {label(', '.join(extra), 200)}")
         name, login, exempt = m.get("name"), m.get("login"), m.get("exempt", False)
-        if not isinstance(name, str) or not NAME_RX.match(name):
+        if not isinstance(name, str) or not NAME_RX.fullmatch(name):
             raise ConfigError(f"kitchen: member {i}: name must match {NAME_RX.pattern}")
-        if not isinstance(login, str) or not LOGIN_RX.match(login):
+        if not isinstance(login, str) or not LOGIN_RX.fullmatch(login):
             raise ConfigError(f"kitchen: member {name}: login must be a Unix login ({LOGIN_RX.pattern})")
         inbox = m.get("inbox", "to-" + name)
-        if not isinstance(inbox, str) or not INBOX_RX.match(inbox) or inbox == SHARED:
+        if not isinstance(inbox, str) or not INBOX_RX.fullmatch(inbox) or inbox == SHARED:
             raise ConfigError(f"kitchen: member {name}: inbox must match {INBOX_RX.pattern} and not be {SHARED}")
         if not isinstance(exempt, bool):
             raise ConfigError(f"kitchen: member {name}: exempt must be true or false")
@@ -455,12 +469,23 @@ class Kitchen:
         return {"sender": sender, "subject": subject, "key": key, "id": note_id(st), "hdr": hdr}
 
     def describe(self, rel):
+        """describe_open of the note as it is now. Its identity is remembered for key(): what was described (and
+        told or announced) is the file whose identity is recorded, even when the name was replaced in between."""
         try:
             st, head = self.read_note(rel, HEAD_BYTES)
         except OSError:
+            # Unreadable to you: still counted per owner for the wake cooldown, so an unreadable note cannot get
+            # its sender a second cooldown key.
+            try:
+                st = self.lstat_note(rel)
+                key = "unknown" if st.st_nlink != 1 else f"uid:{self.uid_of(rel, st)}"
+            except OSError:
+                key = "unknown"
             return {"sender": "? (unreadable)", "subject": label(os.path.basename(rel)[:-3], MAX_SUBJECT),
-                    "key": "unknown", "id": "", "hdr": {}}
-        return self.describe_open(rel, st, head)
+                    "key": key, "id": "", "hdr": {}}
+        d = self.describe_open(rel, st, head)
+        self.ids[rel] = d["id"]
+        return d
 
     def sender(self, rel):
         return self.describe(rel)["sender"]
@@ -517,11 +542,10 @@ class Kitchen:
 
     def load_deleted(self):
         try:
-            with open(self.state_path("deleted.json")) as f:
-                d = json.load(f)
+            d = read_state_json(self.state_path("deleted.json"))
             ts = d.get("deleted", []) if isinstance(d, dict) else []
             return [t for t in ts if isinstance(t, (int, float)) and not isinstance(t, bool)]
-        except (OSError, ValueError):
+        except (OSError, ValueError):   # UnicodeDecodeError is a ValueError
             return []
 
     def record_deleted(self, mtime):
@@ -531,10 +555,16 @@ class Kitchen:
             keep.append(mtime)
         self.write_state("deleted.json", {"version": 1, "deleted": sorted(keep)})
 
+    def unrecord_deleted(self, mtime):
+        """Take back one record_deleted(mtime) (the unlink after it failed)."""
+        keep = self.load_deleted()
+        if mtime in keep:
+            keep.remove(mtime)
+            self.write_state("deleted.json", {"version": 1, "deleted": sorted(keep)})
+
     def load_seen(self, strict=False):
         try:
-            with open(self.state) as f:
-                d = json.load(f)
+            d = read_state_json(self.state)
             seen = d.get("seen", {}) if isinstance(d, dict) else {}
             return seen if isinstance(seen, dict) else {}
         except FileNotFoundError:
@@ -558,7 +588,8 @@ class Kitchen:
             seen = self.load_seen()
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.now()))
             for r, nid in ids.items():
-                if not is_seen(seen, r, nid):
+                v = seen.get(r)
+                if not (isinstance(v, dict) and v.get("id") and v["id"] == nid):   # new, replaced or an old mark
                     seen[r] = {"at": stamp, "id": nid}
             self.save_seen(seen)
 
@@ -593,7 +624,7 @@ class Kitchen:
             if len(hits) == 1:
                 return hits[0]
             raise KitchenError(f"kitchen: no note named {clean(name)!r}" if not hits else
-                               f"kitchen: {clean(name)!r} is in more than one folder; say which: " + ", ".join(hits))
+                               f"kitchen: {clean(name)!r} is in more than one folder; say which: " + clean(", ".join(hits)))
         p = name if os.path.isabs(name) else os.path.join(self.root, name)
         real = os.path.realpath(p)
         rel = os.path.relpath(real, self.root)
@@ -648,17 +679,23 @@ class Kitchen:
             print(f"Kitchen table for {self.me}: no new notes.", file=out)
             return 0
         ids = {}
+        failed = 0
         if show:
             limit = self.max_body() + READ_SLACK
             for r in rels:
+                # A note's name is another member's text: printed through label(), so no line break or control
+                # character in it can forge a banner or reach the terminal.
+                name = label(r, 300)
                 try:
                     st, raw = self.read_note(r, limit + 1)
-                except OSError as e:
-                    raise KitchenError(f"kitchen: cannot read {r}: {e.strerror}", 1) from None
+                except OSError as e:   # one note you cannot open does not stop the others (nor their marks)
+                    print(f"kitchen: cannot read {name}: {e.strerror or e}", file=sys.stderr)
+                    failed += 1
+                    continue
                 d = self.describe_open(r, st, raw)   # the sender and the text come from the same open file
                 cut = len(raw) > limit
                 text = raw[:limit].decode("utf-8", "replace")
-                print(f"===== {r}  (from {d['sender']}) =====", file=out)
+                print(f"===== {name}  (from {d['sender']}) =====", file=out)
                 print(clean(text).rstrip("\n"), file=out)
                 if cut:
                     print(f"----- cut at {limit // 1024} KiB (the body limit of {self.max_body() // 1024} KiB plus "
@@ -675,7 +712,7 @@ class Kitchen:
         self.mark(ids)
         if not show:
             print(f"Marked {len(ids)} note{'s' if len(ids) != 1 else ''} read.", file=out)
-        return 0
+        return 1 if failed else 0
 
     def cmd_list(self, out):
         seen = self.load_seen()
@@ -771,18 +808,18 @@ class Kitchen:
 
     def cmd_delete(self, out, target, yes=False, ask=None):
         rel = self.resolve(target)
-        path = os.path.join(self.root, rel)
         fo, _, name = rel.partition("/")
+        shown = label(rel, 300)   # a name can hold another member's control characters
         try:
             st = self.lstat_note(rel)
         except OSError as e:
-            raise KitchenError(f"kitchen: cannot delete {rel}: {e.strerror}", 1) from None
+            raise KitchenError(f"kitchen: cannot delete {shown}: {e.strerror}", 1) from None
         if self.uid_of(rel, st) != self.uid:
-            raise KitchenError(f"kitchen: {rel} is not your note; each member deletes only their own")
+            raise KitchenError(f"kitchen: {shown} is not your note; each member deletes only their own")
         if not yes:
             if ask is None:
                 raise KitchenError("kitchen: delete needs --yes when there is no terminal to ask on")
-            if ask(f"Delete your note {rel}? Notes are the record. [y/N] ").strip().lower() != "y":
+            if ask(f"Delete your note {shown}? Notes are the record. [y/N] ").strip().lower() != "y":
                 print("Stopped. Nothing was deleted.", file=out)
                 return 0
         with Lock(self.state_path("write.lock")):
@@ -790,9 +827,17 @@ class Kitchen:
             try:
                 now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                 if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-                    raise KitchenError(f"kitchen: {rel} changed while asking; nothing was deleted", 1)
-                self.record_deleted(now.st_mtime)   # a deleted note still counts toward your limit in the window
-                os.unlink(name, dir_fd=dfd)
+                    raise KitchenError(f"kitchen: {shown} changed while asking; nothing was deleted", 1)
+                # A deleted note still counts toward your limit in the window: recorded before the unlink (so a
+                # crash in between never gives a slot back) and taken back when the unlink fails (the note is
+                # still on the table and counts as itself).
+                self.record_deleted(now.st_mtime)
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError as e:
+                    self.unrecord_deleted(now.st_mtime)
+                    raise KitchenError(f"kitchen: cannot delete {shown}: {e.strerror}; nothing was deleted", 1) \
+                        from None
             finally:
                 os.close(dfd)
         try:
@@ -802,7 +847,7 @@ class Kitchen:
                 self.save_seen(seen)
         except (OSError, KitchenError):
             pass
-        print(f"Deleted {path}", file=out)
+        print(f"Deleted {os.path.join(self.root, shown)}", file=out)
         return 0
 
     # ---------------------------------------------------------------- the hook line
@@ -833,7 +878,16 @@ def is_seen(seen, rel, nid):
         return False
     if isinstance(v, dict) and v.get("id") and nid:
         return v["id"] == nid
-    return True   # an old mark without an identity
+    # A mark without an identity (version 1 stored only the time it was read, "%Y-%m-%dT%H:%M:%S" local time):
+    # it covers a file that was last changed before that time, so a note written under the same name later is
+    # unread again. Reading it then stores a mark with an identity.
+    at = v.get("at") if isinstance(v, dict) else v
+    try:
+        read_at = time.mktime(time.strptime(at, "%Y-%m-%dT%H:%M:%S"))
+        changed = int(nid.split(":")[1]) / 1e9
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return True   # no usable time or identity: the mark counts, as before
+    return changed < read_at + 1
 
 
 def describe_config(cfg, out, tsv=False):
@@ -1008,12 +1062,15 @@ SHELLS = {"sh", "dash", "bash", "zsh"}
 
 
 def proc_stat(pid):
-    """(comm, ppid, starttime) of a process, from its stat file under /proc, or None."""
+    """(comm, ppid, starttime) of a running process, from its stat file under /proc, or None. A process that has
+    ended but is not reaped yet (a zombie, state Z or X) is gone: it holds no lock and runs nothing."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             raw = f.read().decode("utf-8", "replace")
         comm = raw[raw.index("(") + 1:raw.rindex(")")]
         fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] in ("Z", "X", "x"):
+            return None
         return comm, int(fields[1]), fields[19]
     except (OSError, ValueError, IndexError):
         return None
@@ -1073,25 +1130,6 @@ def take_waiter_lock(sdir, sid, owner):
     me = proc_stat(os.getpid())
     record = f"{owner[0]} {owner[1]} {os.getpid()} {me[2] if me else ''} {since} {sid}\n".encode()
     mine = f"wait-{sid}.lock"
-    for n in os.listdir(sdir):   # waiters of this process under another session id
-        if not (n.startswith("wait-") and n.endswith(".lock")) or n == mine:
-            continue
-        try:
-            fd = os.open(os.path.join(sdir, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                continue   # nobody holds it
-            except BlockingIOError:
-                h = parse_holder(os.pread(fd, 200, 0))
-        finally:
-            os.close(fd)
-        if h and tuple(h["owner"]) == tuple((owner[0], owner[1])):
-            if h["since"] > since:
-                return None
-            stop_waiter(h)
     path = os.path.join(sdir, mine)
     give_up = time.monotonic() + LOCK_GRACE
     asked = set()
@@ -1120,17 +1158,45 @@ def take_waiter_lock(sdir, sid, owner):
             continue
         os.ftruncate(lf, 0)
         os.pwrite(lf, record, 0)
-        return lf
+        break
+    # Waiters of this process under another session id (after /clear), looked for only now that this arm holds
+    # its own lock and its record is written: of two arms that overlap, the one that looks last sees the other's
+    # held lock, so one of them always steps aside. The newer arm (start time, then pid) stays.
+    for n in os.listdir(sdir):
+        if not (n.startswith("wait-") and n.endswith(".lock")) or n == mine:
+            continue
+        try:
+            fd = os.open(os.path.join(sdir, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                continue   # nobody holds it
+            except BlockingIOError:
+                h = parse_holder(os.pread(fd, 200, 0))
+        finally:
+            os.close(fd)
+        if h and tuple(h["owner"]) == tuple(owner) and h["pid"] != os.getpid():
+            if (h["since"], h["pid"]) > (since, os.getpid()):
+                os.close(lf)
+                return None
+            stop_waiter(h)
+    return lf
 
 
-def set_pdeathsig():
-    """In the inotifywait child: die with the waiter, even when the waiter is killed with SIGKILL."""
+def set_pdeathsig(parent):
+    """In the inotifywait child: die with the waiter (pid `parent`), even when the waiter is killed with SIGKILL.
+    The death signal only covers a parent that dies after it is set: when the waiter is already gone (this child
+    was reparented between the fork and here), the child ends itself at once."""
+    import signal
     try:
         import ctypes
-        import signal
         ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL), 0, 0, 0)   # PR_SET_PDEATHSIG
     except Exception:   # noqa: BLE001
         pass
+    if os.getppid() != parent:
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 def log_wait_problem(sdir, text):
@@ -1182,7 +1248,8 @@ def wait(opts, uid, user_of, owner_of, stdin=None):
     def stop(signum, frame):
         raise SystemExit(0)
 
-    for s in (signal.SIGTERM, signal.SIGHUP):   # a stop request runs the cleanup below (inotifywait goes too)
+    STOP_SIGNALS = {signal.SIGTERM, signal.SIGHUP}
+    for s in STOP_SIGNALS:   # a stop request runs the cleanup below (inotifywait goes too)
         try:
             signal.signal(s, stop)
         except (ValueError, OSError):
@@ -1220,22 +1287,34 @@ def wait(opts, uid, user_of, owner_of, stdin=None):
             """2 to wake now, 0 to stop (the session's process is gone), None to keep waiting."""
             if not alive(owner):
                 return 0
+            # A stop request (a newer arm's SIGTERM) waits while this runs: a wake slot taken and a note saved as
+            # announced always end in the wake itself (exit 2). Stopping between them would mark the note
+            # announced, so the newer arm skips it, with no wake at all. When there is nothing to wake for, a
+            # held stop request is taken at the end.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
             new = fresh()
             if not new:
                 release[0] = None
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
                 return None
             wake, _held, at = take_wake_slots(k, new, sdir)
             release[0] = None if at is None else time.monotonic() + max(0.0, at - time.time())
             if not wake:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
                 return None
-            return announce(k, wake, announced, ann_path)
+            return announce(k, wake, announced, ann_path)   # signals stay blocked up to the exit
 
         # The watch is set up first, then the folder is scanned: no note can slip in between the two.
         # Any event is only a trigger; the folder is scanned again (dotfiles, a write in progress, never count).
-        proc = subprocess.Popen([opts["inotifywait"] or cfg["inotifywait"], "-m", "-e", "close_write",
-                                 "-e", "moved_to", "--format", "%e %f", folder],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                                preexec_fn=set_pdeathsig)
+        iw = opts["inotifywait"] or cfg["inotifywait"]
+        waiter = os.getpid()
+        try:
+            proc = subprocess.Popen([iw, "-m", "-e", "close_write", "-e", "moved_to", "--format", "%e %f", folder],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                    preexec_fn=lambda: set_pdeathsig(waiter))
+        except OSError as e:   # missing or not executable: the same diagnostic as a watch that fails
+            log_wait_problem(sdir, f"inotifywait could not start ({iw}): {e.strerror or e}")
+            return 0
         ok, msg = wait_established(proc)
         if not ok:
             log_wait_problem(sdir, f"inotifywait could not watch {folder}: {msg.decode('utf-8', 'replace')}")
@@ -1307,8 +1386,7 @@ def take_wake_slots(k, new, sdir, now=None):
     try:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
-            with open(path) as f:
-                st = json.load(f)
+            st = read_state_json(path)
         except (OSError, ValueError):
             st = {}
         now = time.time() if now is None else now
@@ -1373,11 +1451,11 @@ def wait_established(proc, limit=10.0):
 
 def announce(k, new, announced, ann_path):
     """One stderr line for Claude (senders and subjects only, never a body), then exit 2: the documented wake."""
+    ds = [k.describe(r) for r in new]   # first: the keys saved below are the identities of the files described
     announced.update(k.key(r) for r in new)
     save_json_list(ann_path, announced)
     senders, subs = [], []
-    for i, r in enumerate(new):
-        d = k.describe(r)
+    for i, d in enumerate(ds):
         if d["sender"] not in senders:
             senders.append(d["sender"])
         if i < 3:
@@ -1393,8 +1471,7 @@ def announce(k, new, announced, ann_path):
 
 def load_json_list(path):
     try:
-        with open(path) as f:
-            d = json.load(f)
+        d = read_state_json(path)
         return {x for x in d if isinstance(x, str)} if isinstance(d, list) else set()
     except (OSError, ValueError):
         return set()
@@ -1409,16 +1486,32 @@ def save_json_list(path, items):
 
 
 def prune_wait_files(sdir, days=7, keep=None):
-    """Old sessions' lock, announced and told files (untouched for a week) go; the current session's never, and a
-    held lock is never removed (it is unlinked while this process holds it, so a waiter that opened the same file
-    sees the change after its own lock and opens the path again)."""
+    """Old sessions' lock, announced and told files (untouched for a week) go; the current session's never, nor
+    those of a session whose Claude Code process still runs (its lock file names that process: an idle session
+    keeps its announced list however long it waits), and a held lock is never removed (it is unlinked while this
+    process holds it, so a waiter that opened the same file sees the change after its own lock and opens the path
+    again)."""
     import fcntl
     cut = time.time() - days * 86400
     try:
         names = os.listdir(sdir)
     except OSError:
         return
-    mine = {f"wait-{keep}.lock", f"announced-{keep}.json", f"told-{keep}.json"} if keep else set()
+    live = {keep} if keep else set()
+    for n in names:
+        if n.startswith("wait-") and n.endswith(".lock"):
+            try:
+                fd = os.open(os.path.join(sdir, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    h = parse_holder(os.pread(fd, 200, 0))
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
+            if h and alive(h["owner"]):
+                live.add(n[len("wait-"):-len(".lock")])
+    mine = {f"{kind}-{sid}{ext}" for sid in live for kind, ext in (("wait", ".lock"), ("announced", ".json"),
+                                                                     ("told", ".json"))}
     for n in names:
         if not n.startswith(("wait-", "announced-", "told-")) or n in mine:
             continue

@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 # sim-install.sh: run install.sh against a temp root, unprivileged. Never touches the live system.
 #   bash sim-install.sh [MODE]      MODE is one of:
-#   pass       tool, symlinks, config, table folders and ACLs; every TEST step passes
+#   pass       tool, symlinks, config, table folders and ACLs; every TEST step passes, and no command run as a
+#              member inherits the install lock (fd 9)
 #   fail       SIM_FLIP lets the first member delete the second member's file: the TEST fails, and the output shows
 #              that the undo ran and left nothing behind
 #   undo       pass, then a fake note lands in one inbox and the written undo script runs: files gone, empty
 #              folders gone, the folder with the note kept
 #   undofail   pass, the installed config is changed and its backup cannot be saved: the undo keeps the config
 #   replay     pass, undo, install again, then the FIRST undo runs again: it refuses, the second install stays
-#   again      pass, then a second run: refused, the first install untouched
+#   undolock   pass; an undo refuses while another holds the install lock, and holds the lock while it asks
+#   again      pass, then a second run: refused, the first install untouched (and its TEST files left alone)
 #   badconfig  a config with two members on one login: refused at the checks, nothing changed
 #   untrusted  a copy of the checkout with a kitchen.py others can write: refused at the checks, nothing changed
 #   badparent  the table's parent folder is writable by others: refused at the checks, nothing changed
 #   nowakes    a config with max_wakes_per_window 0 (no wakes at all) installs and passes its TEST
+#   tmpdir     TMPDIR names a folder that does not exist: the staging copy goes to /tmp anyway, the install passes
+#   fifoconfig the config path is a FIFO with no writer: refused at once (not waited on), nothing changed
+#   badlink    inotifywait is a link through a link in a folder others can write: refused, nothing changed
+#   nodefault  one inbox gets no default ACL (notes written there unreadable): the TEST fails and the undo runs
+#   brokenhook kitchen-hook prints nothing whatever happens: the TEST fails (it must report a note) and undoes
 #   no         the answer to "Go ahead?" is n: nothing changed
 # The members are alice-agent (your own login, so the tool and hooks really run), bob-agent and human (fake
 # logins the stubs know). kitchen-wait needs a real inotifywait: SIM_INOTIFYWAIT=<path> or one on PATH.
@@ -31,6 +38,14 @@ ME="$(id -un)"
 TABLE="$R/srv/kitchen-table"
 echo "== simulation root: $T"
 
+CONF_IW="$IW"
+if [[ "$MODE" == badlink ]]; then   # $R/opt/iw -> $R/opt/open/hop -> the real inotifywait; $R/opt/open is o+w
+	mkdir -p "$R/opt/open"
+	chmod 0777 "$R/opt/open"
+	ln -s "$IW" "$R/opt/open/hop"
+	ln -s "$R/opt/open/hop" "$R/opt/iw"
+	CONF_IW="$R/opt/iw"
+fi
 BOB_LOGIN=kt-sim-bob
 [[ "$MODE" == badconfig ]] && BOB_LOGIN="$ME"
 WAKES=6
@@ -39,7 +54,7 @@ cat >"$T/config.json" <<JSON
 {
   "_comment": "simulation config",
   "root": "$TABLE",
-  "inotifywait": "$IW",
+  "inotifywait": "$CONF_IW",
   "members": [
     {"name": "alice-agent", "login": "$ME"},
     {"name": "bob-agent", "login": "$BOB_LOGIN"},
@@ -56,13 +71,17 @@ echo "chown \$*" >>"$T/calls.log"
 STUB
 cat >"$S/setfacl" <<STUB
 #!/usr/bin/env bash
+if [[ -n "\${SIM_SKIP_DEFAULT:-}" && " \$* " == *" -d "* && " \$* " == *"/\$SIM_SKIP_DEFAULT "* ]]; then exit 0; fi
 printf '%s\n' "\$(printf '%s\t' "\$@")" >>"$T/acl.log"
 for a in "\$@"; do case "\$a" in /*) [[ -e "\$a" ]] || { echo "setfacl: \$a: No such file" >&2; exit 1; } ;; esac; done
 STUB
 cat >"$S/getfacl" <<STUB
 #!/usr/bin/env bash
+dflt=0; for a in "\$@"; do [[ "\$a" == -d ]] && dflt=1; done
 for a in "\$@"; do case "\$a" in -*) continue ;; esac
-	grep -F "	\$a	" "$T/acl.log" | grep -v '	-d	' | tr '\t,' '\n\n' | grep -E '^u:[^:]+:' | sed 's/^u:/user:/' || true
+	if [[ \$dflt == 1 ]]; then grep -F "	\$a	" "$T/acl.log" | grep -E '(^|	)-d	' || true
+	else grep -F "	\$a	" "$T/acl.log" | grep -vE '(^|	)-d	' || true; fi \
+		| tr '\t,' '\n\n' | grep -E '^u:[^:]+:' | sed -E 's/^u:([^:]+):rx\$/u:\1:r-x/; s/^u:/user:/' || true
 done
 STUB
 cat >"$S/getent" <<STUB
@@ -100,12 +119,23 @@ show() {
 	echo "== table: $([[ -d "$TABLE" ]] && (cd "$TABLE" && find . -mindepth 1 | sort | tr '\n' ' ') || echo absent)"
 	echo "== setfacl calls: $(wc -l <"$T/acl.log")"
 }
+fd9_clean() { [[ ! -s "$T/fd9.log" ]] || { echo "== WRONG: a member command inherited the install lock:"; sort -u "$T/fd9.log" | head -5; return 1; }; }
 nothing_installed() { [[ ! -e "$R/usr/local/bin/kitchen" && ! -L "$R/usr/local/bin/kitchen-hook" && ! -L "$R/usr/local/bin/kitchen-wait" && ! -e "$R/etc/kitchen-table/config.json" && ! -e "$TABLE" ]]; }
 undo_script() { find "$R/var/lib/kitchen-table" -maxdepth 1 -name 'undo-*.sh' | sort | head -1; }
 
 case "$MODE" in
-pass | undo | undofail | replay | again | badconfig | nowakes) run_install --yes ;;
+pass | undo | undofail | replay | undolock | again | badconfig | nowakes | badlink) run_install --yes ;;
 fail) SIM_FLIP="$ME:rm:.kitchen-acl-test" run_install --yes ;;
+tmpdir) TMPDIR="$T/no-such-folder" run_install --yes ;;
+fifoconfig)
+	mkfifo "$T/fifo.json"
+	set +e
+	SIMULATE=1 ROOT="$R" PATH="$S:$PATH" timeout 60 bash "$INSTALL" "$T/fifo.json" --yes 2>&1 | tee "$T/install.out"
+	rc=${PIPESTATUS[0]}
+	set -e
+	echo "== exit code: $rc" ;;
+nodefault) SIM_SKIP_DEFAULT=to-bob-agent run_install --yes ;;
+brokenhook) SIM_BREAK_HOOK=1 run_install --yes ;;
 untrusted)
 	# a copy of the checkout inside this one (so only the planted problem differs), with kitchen.py writable by others
 	C="$(mktemp -d "$HERE/.sim-checkout.XXXXXX")"
@@ -124,7 +154,50 @@ first=$rc
 show
 result=1
 case "$MODE" in
-pass | nowakes) [[ $first -eq 0 ]] && ! nothing_installed && grep -q 'woke it with exit 2' "$T/install.out" && result=0 ;;
+pass | nowakes | tmpdir) fd9_clean && [[ $first -eq 0 ]] && ! nothing_installed && grep -q 'woke it with exit 2' "$T/install.out" \
+	&& grep -q 'reports an unread note on the scratch table' "$T/install.out" && result=0 ;;
+undolock)
+	[[ $first -eq 0 ]] || { echo "== WRONG: the install failed"; exit 1; }
+	U="$(undo_script)"
+	LK="$R/var/lib/kitchen-table/install.lock"
+	flock "$LK" sleep 4 &
+	HOLD=$!
+	sleep 0.5
+	run_undo "$U"                                  # someone else holds the lock: refused
+	wait "$HOLD"
+	busy=0; grep -q 'install or undo is running' "$T/undo.out" && [[ $urc -ne 0 && -e "$R/usr/local/bin/kitchen" ]] && busy=1
+	mkfifo "$T/answer"
+	set +e
+	PATH="$S:$PATH" bash "$U" <"$T/answer" >"$T/undo-ask.out" 2>&1 &
+	ASK=$!
+	exec 7>"$T/answer"                             # the undo now waits at its question
+	sleep 1
+	held=0; flock -n "$LK" true || held=1          # and holds the lock while it waits
+	trap '' PIPE; echo n >&7 2>/dev/null; exec 7>&-; trap - PIPE   # an undo that already ended reads nothing
+	wait "$ASK"
+	set -e
+	show
+	if [[ $busy == 1 && $held == 1 && -e "$R/usr/local/bin/kitchen" ]] && grep -q 'Stopped. Nothing was changed' "$T/undo-ask.out"; then
+		echo "== the undo refused while the lock was held, and held it while it asked"; result=0
+	else echo "== WRONG: busy=$busy held=$held (an undo must take the install lock before it checks and asks)"; fi ;;
+fifoconfig)
+	if [[ $first -ne 0 && $first -ne 124 ]] && nothing_installed && grep -q 'FAIL cannot use the config .*not a regular file' "$T/install.out"; then
+		echo "== refused at once: the config is not a regular file"; result=0
+	else echo "== WRONG: a FIFO config must be refused without waiting (exit $first)"; fi ;;
+badlink)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q 'FAIL inotifywait .*open.* is writable by others' "$T/install.out"; then
+		echo "== refused: a link on the way to inotifywait lies in a folder others can write"; result=0
+	else echo "== WRONG: every hop to inotifywait must be trusted"; fi ;;
+nodefault)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q "FAIL .* cannot read .* file in to-bob-agent/" "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out"; then
+		echo "== the inbox without a default ACL failed the TEST, and the undo ran"; result=0
+	else echo "== WRONG: every folder's notes must be tested for reading"; fi ;;
+brokenhook)
+	if [[ $first -ne 0 ]] && nothing_installed && grep -q 'FAIL kitchen-hook as .*did not report' "$T/install.out" \
+		&& grep -q 'Undone: kitchen-table' "$T/install.out"; then
+		echo "== a silent kitchen-hook failed the TEST, and the undo ran"; result=0
+	else echo "== WRONG: the TEST must prove kitchen-hook reports a note, not only that it is silent"; fi ;;
 fail)
 	if [[ $first -ne 0 ]] && nothing_installed && [[ -s "$T/acl.log" ]] && grep -q 'FAIL .* deleted .* file' "$T/install.out" \
 		&& grep -q 'undoing now' "$T/install.out" && grep -q 'Undone: kitchen-table' "$T/install.out"; then
@@ -165,9 +238,15 @@ replay)
 again)
 	[[ $first -eq 0 ]] || { echo "== WRONG: the first install failed"; exit 1; }
 	sum="$(sha256sum "$R/usr/local/bin/kitchen")"
+	# files named like this run's TEST files, for every second it may start in: a refused run never touches them
+	now=$(date +%s)
+	for i in $(seq 0 15); do touch "$TABLE/to-alice-agent/.kitchen-acl-test-$(date -d "@$((now + i))" +%Y%m%dT%H%M%S)"; done
 	run_install --yes >"$T/again.out" 2>&1 || true
+	planted=$(find "$TABLE/to-alice-agent" -name '.kitchen-acl-test-*' | wc -l)
+	rm -f "$TABLE/to-alice-agent"/.kitchen-acl-test-*
 	grep -E 'FAIL|STOP' "$T/again.out" | head -8
 	if grep -q '^== exit code: 0' "$T/again.out"; then echo "== WRONG: the second run went ahead"
+	elif [[ "$planted" != 16 ]]; then echo "== WRONG: the refused run removed a file it did not make ($planted of 16 left)"
 	elif [[ "$(sha256sum "$R/usr/local/bin/kitchen")" == "$sum" && -d "$TABLE/handoffs" ]]; then
 		echo "== second run refused, the first install untouched"; result=0
 	fi ;;

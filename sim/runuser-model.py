@@ -19,6 +19,15 @@ args = sys.argv[2:]
 if len(args) < 4 or args[0] != "-u" or args[2] != "--":
     sys.exit(2)
 user, cmd = args[1], args[3:]
+try:   # a member's command must not inherit the install lock (fd 9): logged, and sim-install.sh fails on it
+    os.fstat(9)
+    with open(os.path.join(T, "fd9.log"), "a") as f:
+        f.write(f"{user}: {' '.join(cmd)[:120]}\n")
+except OSError:
+    pass
+if os.environ.get("SIM_BREAK_HOOK") and os.path.basename(cmd[0]) == "kitchen-hook":
+    sys.stdin.read()   # the brokenhook mode: a kitchen-hook that is silent whatever happens
+    sys.exit(0)
 if cmd[0] not in ("touch", "test", "rm"):
     os.execvp(cmd[0], cmd)
 
