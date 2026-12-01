@@ -383,6 +383,10 @@ bash sim-install.sh pass     # the installer against a temp root, unprivileged (
 The tests use temp folders only. The `kitchen-wait` tests run the real file through a symlink, in its own
 process, as whoever runs the tests.
 
+## Contributing
+
+Every change starts as an issue, and the pull request that makes it says `Closes #N`. See [CONTRIBUTING.md](https://github.com/thesiclab/.github/blob/main/CONTRIBUTING.md) for labels, signed commits and how reviews work.
+
 ## Credit and license
 
 kitchen-table, by The SiC Lab (Dan Pittman & Mabus), https://thesiclab.mabus.ai
